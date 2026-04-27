@@ -1,9 +1,11 @@
 from flask import Blueprint, request, jsonify, session
 from flask_login import login_required, current_user
+from flask import current_app
 from app import db
 from app.models import Account, Transaction
 from app.services.transfer_service import TransferService, ReceiptService
 from app.services.user_service import AuthService
+from app.services.reconciliation_service import IdempotencyService
 from app.utils.security import SecurityUtils, login_required_api
 from app.utils.logger import AuditLogger, SecurityLogger
 from app.utils.two_factor import TransferSecurityService
@@ -11,10 +13,50 @@ from decimal import Decimal
 
 transfer = Blueprint('transfer', __name__)
 
+@transfer.route('/idempotent-key', methods=['GET'])
+@login_required_api
+def get_idempotent_key():
+    operation_type = request.args.get('operation_type', 'transfer')
+    
+    idempotent_key = IdempotencyService.create_idempotent_key(
+        user_id=current_user.id,
+        operation_type=operation_type
+    )
+    
+    return jsonify({
+        'success': True,
+        'data': {
+            'idempotent_key': idempotent_key,
+            'expires_at': (datetime.utcnow() + timedelta(
+                hours=current_app.config.get('IDEMPOTENT_KEY_EXPIRY_HOURS', 24)
+            )).isoformat()
+        }
+    }), 200
+
+from datetime import datetime, timedelta
+
 @transfer.route('/initiate', methods=['POST'])
 @login_required_api
 def initiate_transfer():
     data = request.get_json() if request.is_json else request.form
+    
+    idempotent_key = data.get('idempotent_key')
+    
+    if idempotent_key:
+        existing = IdempotencyService.validate_idempotent_key(
+            idempotent_key=idempotent_key,
+            user_id=current_user.id,
+            operation_type='transfer'
+        )
+        
+        if existing:
+            import json
+            if existing.result:
+                try:
+                    result = json.loads(existing.result)
+                    return jsonify(result), 200 if result.get('success') else 400
+                except:
+                    pass
     
     from_account_id = data.get('from_account_id')
     to_account_number = data.get('to_account_number')
@@ -37,7 +79,13 @@ def initiate_transfer():
         return jsonify({'success': False, 'error': '请输入转账金额'}), 400
     
     try:
-        amount = Decimal(str(amount))
+        if isinstance(amount, (int, float)):
+            amount = Decimal(str(amount))
+        elif isinstance(amount, str):
+            amount = Decimal(amount)
+        else:
+            amount = Decimal(str(amount))
+        
         if amount <= Decimal('0'):
             raise ValueError()
     except:
@@ -65,7 +113,9 @@ def initiate_transfer():
         transaction_type=transaction_type,
         is_real_time=is_real_time,
         ip_address=ip_address,
-        user_agent=user_agent
+        user_agent=user_agent,
+        idempotent_key=idempotent_key,
+        user_id=current_user.id
     )
     
     if not result['success']:
@@ -188,7 +238,13 @@ def preview_transfer():
         return jsonify({'success': False, 'error': '请输入收款账号和金额'}), 400
     
     try:
-        amount = Decimal(str(amount))
+        if isinstance(amount, (int, float)):
+            amount = Decimal(str(amount))
+        elif isinstance(amount, str):
+            amount = Decimal(amount)
+        else:
+            amount = Decimal(str(amount))
+        
         if amount <= Decimal('0'):
             raise ValueError()
     except:
@@ -206,15 +262,7 @@ def preview_transfer():
     
     is_interbank = to_account is None or to_account.bank_code != from_account.bank_code
     
-    fee_rate = Decimal('0.001') if is_interbank else Decimal('0')
-    fee = amount * fee_rate
-    
-    if is_interbank:
-        if fee < Decimal('1.00'):
-            fee = Decimal('1.00')
-        elif fee > Decimal('50.00'):
-            fee = Decimal('50.00')
-    
+    fee = current_app.config['Config'].calculate_fee(amount, is_interbank)
     total_amount = amount + fee
     
     can_transfer, msg = from_account.can_transfer(total_amount)
@@ -225,23 +273,23 @@ def preview_transfer():
             'from_account': {
                 'id': from_account.id,
                 'number': SecurityUtils.mask_sensitive_info(from_account.account_number, 'account'),
-                'available_balance': float(from_account.available_balance)
+                'available_balance': from_account.available_balance
             },
             'to_account': {
                 'number': SecurityUtils.mask_sensitive_info(to_account_number, 'account'),
                 'exists': to_account is not None,
                 'is_owner': to_account and to_account.user_id == current_user.id
             },
-            'amount': float(amount),
-            'fee': float(fee),
-            'total_amount': float(total_amount),
+            'amount': amount,
+            'fee': fee,
+            'total_amount': total_amount,
             'is_interbank': is_interbank,
             'can_transfer': can_transfer,
             'error': msg,
             'limits': {
-                'single_limit': float(from_account.single_transfer_limit),
-                'daily_limit': float(from_account.daily_transfer_limit),
-                'today_used': float(from_account.today_transferred)
+                'single_limit': from_account.single_transfer_limit,
+                'daily_limit': from_account.daily_transfer_limit,
+                'today_used': from_account.today_transferred
             }
         }
     }), 200
@@ -286,22 +334,15 @@ def get_receipt(transaction_id):
 @transfer.route('/interbank/banks', methods=['GET'])
 @login_required_api
 def get_supported_banks():
-    banks = [
-        {'code': '1021000', 'name': '中国工商银行'},
-        {'code': '1031000', 'name': '中国农业银行'},
-        {'code': '1041000', 'name': '中国银行'},
-        {'code': '1051000', 'name': '中国建设银行'},
-        {'code': '3012900', 'name': '交通银行'},
-        {'code': '3021000', 'name': '中信银行'},
-        {'code': '3031000', 'name': '中国光大银行'},
-        {'code': '3041000', 'name': '华夏银行'},
-        {'code': '3051000', 'name': '中国民生银行'},
-        {'code': '3065810', 'name': '广发银行'},
-        {'code': '3075840', 'name': '平安银行'},
-        {'code': '3085840', 'name': '招商银行'},
-        {'code': '3093910', 'name': '兴业银行'},
-        {'code': '3102900', 'name': '上海浦东发展银行'}
-    ]
+    bank_config = current_app.config.get('BANK_CONFIG', {})
+    
+    banks = []
+    for code, config in bank_config.items():
+        if config.get('is_interbank', False):
+            banks.append({
+                'code': code,
+                'name': config.get('name', f'银行{code}')
+            })
     
     return jsonify({
         'success': True,

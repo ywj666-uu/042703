@@ -51,7 +51,7 @@ def dashboard():
                 'active_users': active_users,
                 'total_accounts': total_accounts,
                 'today_transactions': today_transactions,
-                'today_amount': float(today_amount),
+                'today_amount': today_amount,
                 'pending_transactions': pending_transactions,
                 'suspicious_logs': suspicious_logs
             }
@@ -135,8 +135,8 @@ def get_user_detail(user_id):
             'id': acc.id,
             'account_number': acc.account_number,
             'account_type': acc.account_type,
-            'balance': float(acc.balance),
-            'available_balance': float(acc.available_balance),
+            'balance': acc.balance,
+            'available_balance': acc.available_balance,
             'status': acc.status,
             'created_at': acc.created_at.isoformat()
         })
@@ -317,8 +317,8 @@ def list_transactions():
             'transaction_id': txn.transaction_id,
             'from_account': txn.from_account_number,
             'to_account': txn.to_account_number,
-            'amount': float(txn.amount),
-            'fee': float(txn.fee),
+            'amount': txn.amount,
+            'fee': txn.fee,
             'type': txn.transaction_type,
             'status': txn.transaction_status,
             'is_interbank': txn.is_interbank,
@@ -562,8 +562,8 @@ def get_statistics():
                 'completed': completed_transactions.count(),
                 'failed': failed_count,
                 'interbank': interbank_count,
-                'total_amount': float(total_amount),
-                'total_fees': float(total_fees)
+                'total_amount': total_amount,
+                'total_fees': total_fees
             },
             'users': {
                 'new_users': new_users

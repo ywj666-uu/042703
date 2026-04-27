@@ -1,11 +1,18 @@
 import logging
 import json
 from datetime import datetime
+from decimal import Decimal
 from functools import wraps
 from flask import request, current_app, g
 from flask_login import current_user
 from app import db
 from app.models import AuditLog, SecurityLog
+
+
+def decimal_encoder(obj):
+    if isinstance(obj, Decimal):
+        return str(obj)
+    raise TypeError(f'Object of type {obj.__class__.__name__} is not JSON serializable')
 
 class AuditLogger:
     
@@ -76,8 +83,8 @@ class AuditLogger:
                 'transaction_id': transaction.transaction_id,
                 'from_account': transaction.from_account_number,
                 'to_account': transaction.to_account_number,
-                'amount': float(transaction.amount),
-                'fee': float(transaction.fee) if transaction.fee else 0,
+                'amount': transaction.amount,
+                'fee': transaction.fee,
                 'type': transaction.transaction_type
             }
             
@@ -90,7 +97,7 @@ class AuditLogger:
                 ip_address=transaction.ip_address,
                 user_agent=request.user_agent.string[:200] if request.user_agent else None,
                 status=status,
-                details=json.dumps(details)
+                details=json.dumps(details, default=decimal_encoder)
             )
             db.session.add(audit_log)
             db.session.commit()

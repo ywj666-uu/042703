@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from decimal import Decimal
 from flask import current_app
 from werkzeug.security import generate_password_hash, check_password_hash
 from app import db
@@ -65,9 +66,9 @@ class UserService:
             user_id=user.id,
             account_type='savings',
             currency='CNY',
-            balance=0.00,
-            available_balance=0.00,
-            frozen_balance=0.00,
+            balance=Decimal('0.00'),
+            available_balance=Decimal('0.00'),
+            frozen_balance=Decimal('0.00'),
             status='active',
             bank_code='000001',
             branch_name='总行营业部'
@@ -183,8 +184,8 @@ class UserService:
                 'id': acc.id,
                 'account_number': SecurityUtils.mask_sensitive_info(acc.account_number, 'account'),
                 'account_type': acc.account_type,
-                'balance': float(acc.balance),
-                'available_balance': float(acc.available_balance),
+                'balance': acc.balance,
+                'available_balance': acc.available_balance,
                 'status': acc.status,
                 'created_at': acc.created_at.isoformat()
             })

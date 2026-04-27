@@ -1,340 +1,864 @@
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from decimal import Decimal
 from flask import current_app
+from sqlalchemy import select, update
+from sqlalchemy.exc import SQLAlchemyError, OperationalError, IntegrityError
+import json
+import traceback
+
 from app import db
-from app.models import Account, Transaction, DailyLimit
+from app.models import (
+    Account, 
+    Transaction, 
+    DailyLimit,
+    TransactionJournal,
+    InterbankSettlement,
+    IdempotentKey
+)
 from app.utils.security import SecurityUtils, risk_engine
 from app.utils.two_factor import TransferSecurityService
 from app.utils.logger import AuditLogger, SecurityLogger
 
+
 class TransferService:
-    
-    FEE_RATE = Decimal('0.001')
-    MIN_FEE = Decimal('1.00')
-    MAX_FEE = Decimal('50.00')
     
     @classmethod
     def initiate_transfer(cls, from_account_id, to_account_number, amount, 
                           description='', transaction_type='transfer', 
-                          is_real_time=True, ip_address=None, user_agent=None):
-        from app.models import User
+                          is_real_time=True, ip_address=None, user_agent=None,
+                          idempotent_key=None, user_id=None):
+        transaction = None
         
-        from_account = Account.query.get(from_account_id)
-        if not from_account:
-            return {'success': False, 'error': '转出账户不存在'}, None
-        
-        if from_account.status != 'active':
-            return {'success': False, 'error': '转出账户已被冻结或注销'}, None
-        
-        amount = Decimal(str(amount))
-        if amount <= Decimal('0'):
-            return {'success': False, 'error': '转账金额必须大于0'}, None
-        
-        can_transfer, msg = from_account.can_transfer(amount)
-        if not can_transfer:
-            return {'success': False, 'error': msg}, None
-        
-        to_account = Account.query.filter_by(
-            account_number=to_account_number
-        ).first()
-        
-        is_interbank = to_account is None or to_account.bank_code != from_account.bank_code
-        
-        fee = cls._calculate_fee(amount, is_interbank)
-        total_amount = amount + fee
-        
-        if from_account.available_balance < total_amount:
-            return {'success': False, 'error': '余额不足（含手续费）'}, None
-        
-        transaction_data = {
-            'user_id': from_account.user_id,
-            'from_account_id': from_account_id,
-            'to_account_number': to_account_number,
-            'amount': float(amount),
-            'is_interbank': is_interbank,
-            'ip_address': ip_address,
-            'user_agent': user_agent,
-            'timestamp': datetime.utcnow().isoformat()
-        }
-        
-        risk_evaluation = risk_engine.evaluate_transaction_risk(transaction_data)
-        
-        needs_2fa = TransferSecurityService.requires_two_factor(
-            transaction_data, risk_evaluation
-        )
-        
-        transaction = Transaction(
-            transaction_id=Transaction.generate_transaction_id(),
-            from_account_id=from_account_id,
-            to_account_id=to_account.id if to_account else None,
-            from_account_number=from_account.account_number,
-            to_account_number=to_account_number,
-            from_bank_code=from_account.bank_code,
-            to_bank_code=to_account.bank_code if to_account else None,
-            amount=amount,
-            fee=fee,
-            transaction_type=transaction_type,
-            transaction_status='pending',
-            is_interbank=is_interbank,
-            is_real_time=is_real_time,
-            description=description,
-            reference_number=SecurityUtils.generate_transaction_reference(),
-            ip_address=ip_address,
-            risk_score=risk_evaluation['risk_score'],
-            risk_verified=False,
-            two_factor_verified=False
-        )
-        
-        db.session.add(transaction)
-        
-        if risk_evaluation['should_block']:
-            transaction.transaction_status = 'blocked'
-            transaction.failure_reason = '高风险交易已被系统拦截'
-            db.session.commit()
+        try:
+            if idempotent_key and user_id:
+                existing_key = cls._check_idempotency(idempotent_key, user_id)
+                if existing_key:
+                    return cls._get_cached_idempotent_result(existing_key)
             
-            SecurityLogger.log_suspicious_transaction(
-                transaction=transaction,
-                risk_score=risk_evaluation['risk_score'],
-                risk_details=risk_evaluation['risk_details']
+            from_account = Account.query.get(from_account_id)
+            if not from_account:
+                return {'success': False, 'error': '转出账户不存在'}, None
+            
+            if from_account.status != 'active':
+                return {'success': False, 'error': '转出账户已被冻结或注销'}, None
+            
+            try:
+                if isinstance(amount, (int, float)):
+                    amount = Decimal(str(amount))
+                elif isinstance(amount, str):
+                    amount = Decimal(amount)
+                elif not isinstance(amount, Decimal):
+                    return {'success': False, 'error': '无效的金额格式'}, None
+            except (ValueError, TypeError):
+                return {'success': False, 'error': '无效的金额格式'}, None
+            
+            if amount <= Decimal('0'):
+                return {'success': False, 'error': '转账金额必须大于0'}, None
+            
+            can_transfer, msg = cls._validate_transfer_limits(from_account, amount)
+            if not can_transfer:
+                return {'success': False, 'error': msg}, None
+            
+            to_account = Account.query.filter_by(
+                account_number=to_account_number
+            ).first()
+            
+            is_interbank = to_account is None or to_account.bank_code != from_account.bank_code
+            
+            fee = cls._calculate_fee(amount, is_interbank)
+            total_amount = amount + fee
+            
+            if from_account.available_balance < total_amount:
+                return {'success': False, 'error': '余额不足（含手续费）'}, None
+            
+            transaction_data = {
+                'user_id': from_account.user_id,
+                'from_account_id': from_account_id,
+                'to_account_number': to_account_number,
+                'amount': amount,
+                'is_interbank': is_interbank,
+                'ip_address': ip_address,
+                'user_agent': user_agent,
+                'timestamp': datetime.utcnow().isoformat()
+            }
+            
+            risk_evaluation = risk_engine.evaluate_transaction_risk(transaction_data)
+            
+            needs_2fa = TransferSecurityService.requires_two_factor(
+                transaction_data, risk_evaluation
             )
             
-            return {
-                'success': False,
-                'error': '交易被系统拦截，请联系客服',
+            transaction = Transaction(
+                transaction_id=Transaction.generate_transaction_id(),
+                from_account_id=from_account_id,
+                to_account_id=to_account.id if to_account else None,
+                from_account_number=from_account.account_number,
+                to_account_number=to_account_number,
+                from_bank_code=from_account.bank_code,
+                to_bank_code=to_account.bank_code if to_account else None,
+                amount=amount,
+                fee=fee,
+                transaction_type=transaction_type,
+                transaction_status='pending',
+                is_interbank=is_interbank,
+                is_real_time=is_real_time,
+                description=description,
+                reference_number=SecurityUtils.generate_transaction_reference(),
+                ip_address=ip_address,
+                risk_score=risk_evaluation['risk_score'],
+                risk_verified=False,
+                two_factor_verified=False
+            )
+            
+            if idempotent_key and user_id:
+                idempotent_record = IdempotentKey(
+                    idempotent_key=idempotent_key,
+                    user_id=user_id,
+                    transaction_id=transaction.transaction_id,
+                    status='processing',
+                    expires_at=datetime.utcnow() + timedelta(
+                        hours=current_app.config.get('IDEMPOTENT_KEY_EXPIRY_HOURS', 24)
+                    )
+                )
+                db.session.add(idempotent_record)
+            
+            db.session.add(transaction)
+            
+            if risk_evaluation['should_block']:
+                transaction.transaction_status = 'blocked'
+                transaction.failure_reason = '高风险交易已被系统拦截'
+                db.session.commit()
+                
+                SecurityLogger.log_suspicious_transaction(
+                    transaction=transaction,
+                    risk_score=risk_evaluation['risk_score'],
+                    risk_details=risk_evaluation['risk_details']
+                )
+                
+                result = {
+                    'success': False,
+                    'error': '交易被系统拦截，请联系客服',
+                    'transaction_id': transaction.transaction_id,
+                    'risk_level': risk_evaluation['risk_level']
+                }
+                
+                if idempotent_key and user_id:
+                    cls._cache_idempotent_result(idempotent_key, user_id, result, 'failed')
+                
+                return result, transaction
+            
+            db.session.commit()
+            
+            response = {
+                'success': True,
                 'transaction_id': transaction.transaction_id,
-                'risk_level': risk_evaluation['risk_level']
-            }, transaction
-        
-        db.session.commit()
-        
-        response = {
-            'success': True,
-            'transaction_id': transaction.transaction_id,
-            'reference_number': transaction.reference_number,
-            'amount': float(amount),
-            'fee': float(fee),
-            'total_amount': float(total_amount),
-            'needs_two_factor': needs_2fa,
-            'risk_level': risk_evaluation['risk_level'],
-            'risk_score': risk_evaluation['risk_score'],
-            'message': '交易已创建' + ('，请完成双重验证' if needs_2fa else '')
-        }
-        
-        if needs_2fa:
-            response['two_factor_purpose'] = 'transfer'
-        else:
-            response['message'] = '交易正在处理中'
-        
-        return response, transaction
+                'reference_number': transaction.reference_number,
+                'amount': amount,
+                'fee': fee,
+                'total_amount': total_amount,
+                'needs_two_factor': needs_2fa,
+                'risk_level': risk_evaluation['risk_level'],
+                'risk_score': risk_evaluation['risk_score'],
+                'message': '交易已创建' + ('，请完成双重验证' if needs_2fa else '')
+            }
+            
+            if needs_2fa:
+                response['two_factor_purpose'] = 'transfer'
+            else:
+                response['message'] = '交易正在处理中'
+            
+            if idempotent_key and user_id:
+                cls._cache_idempotent_result(idempotent_key, user_id, response, 'processing')
+            
+            return response, transaction
+            
+        except Exception as e:
+            current_app.logger.error(f'initiate_transfer error: {str(e)}\n{traceback.format_exc()}')
+            if transaction:
+                try:
+                    transaction.transaction_status = 'failed'
+                    transaction.failure_reason = str(e)
+                    db.session.commit()
+                except:
+                    db.session.rollback()
+            
+            return {'success': False, 'error': f'创建交易失败: {str(e)}'}, None
     
     @classmethod
     def confirm_transfer(cls, transaction_id, two_factor_verified=False):
-        transaction = Transaction.query.filter_by(
-            transaction_id=transaction_id
-        ).first()
+        transaction = None
+        from_account = None
         
-        if not transaction:
-            return {'success': False, 'error': '交易不存在'}
-        
-        if transaction.transaction_status != 'pending':
-            return {
-                'success': False, 
-                'error': f'交易状态异常: {transaction.transaction_status}'
-            }
-        
-        if two_factor_verified:
-            transaction.two_factor_verified = True
-        
-        from_account = Account.query.get(transaction.from_account_id)
-        to_account = Account.query.get(transaction.to_account_id) if transaction.to_account_id else None
-        
-        if not from_account:
-            transaction.transaction_status = 'failed'
-            transaction.failure_reason = '转出账户不存在'
-            db.session.commit()
-            return {'success': False, 'error': '转出账户不存在'}
-        
-        total_amount = transaction.amount + transaction.fee
-        
-        if from_account.available_balance < total_amount:
-            transaction.transaction_status = 'failed'
-            transaction.failure_reason = '余额不足'
-            db.session.commit()
-            return {'success': False, 'error': '余额不足'}
-        
-        transaction.transaction_status = 'processing'
-        transaction.processed_at = datetime.utcnow()
-        db.session.flush()
-        
-        from_account.available_balance -= total_amount
-        from_account.frozen_balance += total_amount
-        
-        today = date.today()
-        daily_limit = DailyLimit.query.filter_by(
-            account_id=from_account.id,
-            date=today
-        ).first()
-        
-        if not daily_limit:
-            daily_limit = DailyLimit(
-                account_id=from_account.id,
-                date=today,
-                total_transferred=Decimal('0'),
-                transaction_count=0
+        try:
+            if not db.session.is_active:
+                db.session.rollback()
+            
+            transaction = Transaction.query.filter_by(
+                transaction_id=transaction_id
+            ).with_for_update(skip_locked=True).first()
+            
+            if not transaction:
+                return {'success': False, 'error': '交易不存在'}
+            
+            if transaction.transaction_status == 'completed':
+                return {
+                    'success': True,
+                    'transaction_id': transaction.transaction_id,
+                    'status': 'completed',
+                    'completed_at': transaction.completed_at.isoformat() if transaction.completed_at else None
+                }
+            
+            if transaction.transaction_status not in ['pending', 'processing']:
+                return {
+                    'success': False, 
+                    'error': f'交易状态异常: {transaction.transaction_status}'
+                }
+            
+            if two_factor_verified:
+                transaction.two_factor_verified = True
+            
+            try:
+                from_account = db.session.query(Account).filter(
+                    Account.id == transaction.from_account_id
+                ).with_for_update(skip_locked=True).first()
+            except OperationalError:
+                db.session.rollback()
+                return {'success': False, 'error': '系统繁忙，请稍后重试'}
+            
+            if not from_account:
+                transaction.transaction_status = 'failed'
+                transaction.failure_reason = '转出账户不存在'
+                db.session.commit()
+                return {'success': False, 'error': '转出账户不存在'}
+            
+            total_amount = transaction.amount + transaction.fee
+            
+            if from_account.available_balance < total_amount:
+                transaction.transaction_status = 'failed'
+                transaction.failure_reason = '余额不足'
+                db.session.commit()
+                return {'success': False, 'error': '余额不足'}
+            
+            if from_account.status != 'active':
+                transaction.transaction_status = 'failed'
+                transaction.failure_reason = '转出账户状态异常'
+                db.session.commit()
+                return {'success': False, 'error': '转出账户已被冻结或注销'}
+            
+            transaction.transaction_status = 'processing'
+            transaction.processed_at = datetime.utcnow()
+            db.session.flush()
+            
+            try:
+                if transaction.is_interbank:
+                    result = cls._execute_interbank_transfer(
+                        transaction, from_account, total_amount
+                    )
+                else:
+                    result = cls._execute_intra_transfer(
+                        transaction, from_account, total_amount
+                    )
+                
+                if result['success']:
+                    db.session.commit()
+                    
+                    idempotent_record = IdempotentKey.query.filter_by(
+                        transaction_id=transaction.transaction_id
+                    ).first()
+                    if idempotent_record:
+                        cls._cache_idempotent_result(
+                            idempotent_record.idempotent_key,
+                            idempotent_record.user_id,
+                            {
+                                'success': True,
+                                'transaction_id': transaction.transaction_id,
+                                'status': 'completed'
+                            },
+                            'success'
+                        )
+                    
+                    return {
+                        'success': True,
+                        'transaction_id': transaction.transaction_id,
+                        'status': 'completed',
+                        'completed_at': transaction.completed_at.isoformat() if transaction.completed_at else None
+                    }
+                else:
+                    db.session.rollback()
+                    
+                    try:
+                        transaction_refresh = Transaction.query.filter_by(
+                            transaction_id=transaction_id
+                        ).first()
+                        if transaction_refresh:
+                            transaction_refresh.transaction_status = 'failed'
+                            transaction_refresh.failure_reason = result.get('error', '转账失败')
+                            db.session.commit()
+                    except:
+                        db.session.rollback()
+                    
+                    return {
+                        'success': False,
+                        'transaction_id': transaction_id,
+                        'status': 'failed',
+                        'error': result.get('error', '转账失败')
+                    }
+                    
+            except Exception as e:
+                db.session.rollback()
+                current_app.logger.error(
+                    f'转账执行异常: {str(e)}\n{traceback.format_exc()}'
+                )
+                
+                try:
+                    transaction_refresh = Transaction.query.filter_by(
+                        transaction_id=transaction_id
+                    ).first()
+                    if transaction_refresh:
+                        transaction_refresh.transaction_status = 'failed'
+                        transaction_refresh.failure_reason = f'系统异常: {str(e)}'
+                        db.session.commit()
+                except:
+                    pass
+                
+                return {
+                    'success': False,
+                    'transaction_id': transaction_id,
+                    'status': 'failed',
+                    'error': f'转账失败: {str(e)}'
+                }
+                
+        except Exception as e:
+            current_app.logger.error(
+                f'confirm_transfer 外部异常: {str(e)}\n{traceback.format_exc()}'
             )
-            db.session.add(daily_limit)
-        
-        daily_limit.total_transferred += transaction.amount
-        daily_limit.transaction_count += 1
-        from_account.today_transferred += transaction.amount
-        from_account.last_transfer_date = today
-        
-        db.session.flush()
-        
-        if transaction.is_interbank:
-            result = cls._process_interbank_transfer(transaction, from_account, to_account)
-        else:
-            result = cls._process_intra_transfer(transaction, from_account, to_account)
-        
-        if result['success']:
+            try:
+                db.session.rollback()
+            except:
+                pass
+            
+            return {
+                'success': False,
+                'transaction_id': transaction_id,
+                'status': 'failed',
+                'error': f'系统异常: {str(e)}'
+            }
+    
+    @classmethod
+    def _execute_intra_transfer(cls, transaction, from_account, total_amount):
+        try:
+            to_account = db.session.query(Account).filter(
+                Account.id == transaction.to_account_id
+            ).with_for_update(skip_locked=True).first()
+            
+            if not to_account:
+                return {'success': False, 'error': '转入账户不存在'}
+            
+            if to_account.status != 'active':
+                return {'success': False, 'error': '转入账户已被冻结或注销'}
+            
+            balance_before_from = from_account.balance
+            balance_before_to = to_account.balance
+            
+            from_account.available_balance -= total_amount
+            from_account.frozen_balance += total_amount
+            db.session.flush()
+            
+            journal_debit = TransactionJournal(
+                journal_id=TransactionJournal.generate_journal_id(),
+                transaction_id=transaction.transaction_id,
+                account_id=from_account.id,
+                journal_type='debit',
+                amount=transaction.amount,
+                balance_before=balance_before_from,
+                balance_after=from_account.balance - total_amount,
+                description=f'转账扣款 - {to_account.account_number}'
+            )
+            db.session.add(journal_debit)
+            
+            if transaction.fee > Decimal('0'):
+                journal_fee = TransactionJournal(
+                    journal_id=TransactionJournal.generate_journal_id(),
+                    transaction_id=transaction.transaction_id,
+                    account_id=from_account.id,
+                    journal_type='fee',
+                    amount=transaction.fee,
+                    balance_before=balance_before_from,
+                    balance_after=from_account.balance - total_amount,
+                    description='转账手续费'
+                )
+                db.session.add(journal_fee)
+            
             from_account.frozen_balance -= total_amount
             from_account.balance -= total_amount
+            
+            to_account.balance += transaction.amount
+            to_account.available_balance += transaction.amount
+            
+            journal_credit = TransactionJournal(
+                journal_id=TransactionJournal.generate_journal_id(),
+                transaction_id=transaction.transaction_id,
+                account_id=to_account.id,
+                journal_type='credit',
+                amount=transaction.amount,
+                balance_before=balance_before_to,
+                balance_after=balance_before_to + transaction.amount,
+                description=f'转账入账 - {from_account.account_number}'
+            )
+            db.session.add(journal_credit)
+            
+            cls._update_daily_limit(from_account.id, transaction.amount)
             
             transaction.transaction_status = 'completed'
             transaction.completed_at = datetime.utcnow()
             
             AuditLogger.log_transaction(transaction, 'transfer', 'success')
-        else:
+            
+            return {'success': True}
+            
+        except Exception as e:
+            current_app.logger.error(
+                f'_execute_intra_transfer error: {str(e)}\n{traceback.format_exc()}'
+            )
+            raise
+    
+    @classmethod
+    def _execute_interbank_transfer(cls, transaction, from_account, total_amount):
+        try:
+            balance_before = from_account.balance
+            
+            from_account.available_balance -= total_amount
+            from_account.frozen_balance += total_amount
+            db.session.flush()
+            
+            journal_debit = TransactionJournal(
+                journal_id=TransactionJournal.generate_journal_id(),
+                transaction_id=transaction.transaction_id,
+                account_id=from_account.id,
+                journal_type='debit',
+                amount=transaction.amount,
+                balance_before=balance_before,
+                balance_after=from_account.balance - total_amount,
+                description=f'跨行转账扣款 - {transaction.to_account_number}'
+            )
+            db.session.add(journal_debit)
+            
+            if transaction.fee > Decimal('0'):
+                journal_fee = TransactionJournal(
+                    journal_id=TransactionJournal.generate_journal_id(),
+                    transaction_id=transaction.transaction_id,
+                    account_id=from_account.id,
+                    journal_type='fee',
+                    amount=transaction.fee,
+                    balance_before=balance_before,
+                    balance_after=from_account.balance - total_amount,
+                    description='跨行转账手续费'
+                )
+                db.session.add(journal_fee)
+            
+            settlement = InterbankSettlement(
+                settlement_id=InterbankSettlement.generate_settlement_id(),
+                transaction_id=transaction.transaction_id,
+                from_bank_code=transaction.from_bank_code,
+                to_bank_code=transaction.to_bank_code,
+                amount=transaction.amount,
+                fee=transaction.fee,
+                status=InterbankSettlement.SETTLEMENT_STATUS_PENDING,
+                next_retry_at=datetime.utcnow() + timedelta(minutes=1)
+            )
+            db.session.add(settlement)
+            db.session.flush()
+            
+            cls._update_daily_limit(from_account.id, transaction.amount)
+            
+            if current_app.config.get('REAL_TIME_TRANSFER_ENABLED', True):
+                real_time_result = cls._execute_real_time_settlement(
+                    settlement, transaction, from_account, total_amount
+                )
+                
+                if real_time_result['success']:
+                    transaction.transaction_status = 'completed'
+                    transaction.completed_at = datetime.utcnow()
+                    
+                    AuditLogger.log_transaction(transaction, 'transfer', 'success')
+                    
+                    return {'success': True}
+                else:
+                    if settlement.can_retry():
+                        transaction.transaction_status = 'processing'
+                        return {
+                            'success': True,
+                            'status': 'processing',
+                            'message': '跨行转账处理中，请稍后查询状态'
+                        }
+                    else:
+                        cls._reverse_interbank_transaction(
+                            transaction, from_account, total_amount
+                        )
+                        return {'success': False, 'error': '跨行转账失败，资金已退回'}
+            
+            transaction.transaction_status = 'processing'
+            
+            return {
+                'success': True,
+                'status': 'processing',
+                'message': '跨行转账已提交，等待清算'
+            }
+            
+        except Exception as e:
+            current_app.logger.error(
+                f'_execute_interbank_transfer error: {str(e)}\n{traceback.format_exc()}'
+            )
+            raise
+    
+    @classmethod
+    def _execute_real_time_settlement(cls, settlement, transaction, from_account, total_amount):
+        try:
+            settlement.status = InterbankSettlement.SETTLEMENT_STATUS_PROCESSING
+            settlement.processed_at = datetime.utcnow()
+            settlement.retry_count += 1
+            db.session.flush()
+            
+            to_account = Account.query.filter_by(
+                account_number=transaction.to_account_number
+            ).first()
+            
+            if to_account and to_account.bank_code == transaction.to_bank_code:
+                to_account_balance_before = to_account.balance
+                
+                from_account.frozen_balance -= total_amount
+                from_account.balance -= total_amount
+                
+                to_account.balance += transaction.amount
+                to_account.available_balance += transaction.amount
+                
+                journal_credit = TransactionJournal(
+                    journal_id=TransactionJournal.generate_journal_id(),
+                    transaction_id=transaction.transaction_id,
+                    account_id=to_account.id,
+                    journal_type='credit',
+                    amount=transaction.amount,
+                    balance_before=to_account_balance_before,
+                    balance_after=to_account_balance_before + transaction.amount,
+                    description=f'跨行转账入账 - {from_account.account_number}'
+                )
+                db.session.add(journal_credit)
+                
+                settlement.status = InterbankSettlement.SETTLEMENT_STATUS_SUCCESS
+                settlement.completed_at = datetime.utcnow()
+                settlement.is_notified = True
+                
+                return {'success': True}
+            else:
+                from_account.frozen_balance -= total_amount
+                from_account.balance -= total_amount
+                
+                settlement.status = InterbankSettlement.SETTLEMENT_STATUS_PENDING
+                settlement.external_reference = f'EXT_{transaction.transaction_id}'
+                settlement.next_retry_at = datetime.utcnow() + timedelta(
+                    hours=current_app.config.get('INTERBANK_CLEARING_INTERVAL_HOURS', 1)
+                )
+                
+                return {
+                    'success': True,
+                    'status': 'pending',
+                    'message': '跨行转账已提交，等待对方银行确认'
+                }
+                
+        except Exception as e:
+            current_app.logger.error(
+                f'_execute_real_time_settlement error: {str(e)}\n{traceback.format_exc()}'
+            )
+            
+            settlement.status = InterbankSettlement.SETTLEMENT_STATUS_FAILED
+            settlement.error_message = str(e)
+            
+            if settlement.can_retry():
+                settlement.next_retry_at = datetime.utcnow() + timedelta(
+                    minutes=min(settlement.retry_count * 5, 30)
+                )
+            
+            return {'success': False, 'error': str(e)}
+    
+    @classmethod
+    def _reverse_interbank_transaction(cls, transaction, from_account, total_amount):
+        try:
             from_account.available_balance += total_amount
             from_account.frozen_balance -= total_amount
             
-            daily_limit.total_transferred -= transaction.amount
+            journal_reversal = TransactionJournal(
+                journal_id=TransactionJournal.generate_journal_id(),
+                transaction_id=transaction.transaction_id,
+                account_id=from_account.id,
+                journal_type='reversal',
+                amount=total_amount,
+                balance_before=from_account.balance,
+                balance_after=from_account.balance + total_amount,
+                description='转账失败，资金退回'
+            )
+            db.session.add(journal_reversal)
+            
+            cls._reverse_daily_limit(from_account.id, transaction.amount)
+            
+        except Exception as e:
+            current_app.logger.error(
+                f'_reverse_interbank_transaction error: {str(e)}\n{traceback.format_exc()}'
+            )
+    
+    @classmethod
+    def _update_daily_limit(cls, account_id, amount):
+        today = date.today()
+        
+        daily_limit = DailyLimit.query.filter_by(
+            account_id=account_id,
+            date=today
+        ).with_for_update().first()
+        
+        if not daily_limit:
+            daily_limit = DailyLimit(
+                account_id=account_id,
+                date=today,
+                total_transferred=Decimal('0'),
+                transaction_count=0
+            )
+            db.session.add(daily_limit)
+            db.session.flush()
+        
+        daily_limit.total_transferred += amount
+        daily_limit.transaction_count += 1
+        
+        account = Account.query.get(account_id)
+        if account:
+            account.today_transferred += amount
+            account.last_transfer_date = today
+    
+    @classmethod
+    def _reverse_daily_limit(cls, account_id, amount):
+        today = date.today()
+        
+        daily_limit = DailyLimit.query.filter_by(
+            account_id=account_id,
+            date=today
+        ).first()
+        
+        if daily_limit:
+            daily_limit.total_transferred -= amount
             daily_limit.transaction_count -= 1
-            from_account.today_transferred -= transaction.amount
-            
-            transaction.transaction_status = 'failed'
-            transaction.failure_reason = result.get('error', '转账失败')
-            
-            AuditLogger.log_transaction(transaction, 'transfer', 'failure')
         
-        db.session.commit()
-        
-        return {
-            'success': result['success'],
-            'transaction_id': transaction.transaction_id,
-            'status': transaction.transaction_status,
-            'completed_at': transaction.completed_at.isoformat() if transaction.completed_at else None,
-            'error': result.get('error')
-        }
+        account = Account.query.get(account_id)
+        if account:
+            account.today_transferred -= amount
     
     @classmethod
-    def _process_intra_transfer(cls, transaction, from_account, to_account):
-        if not to_account:
-            return {'success': False, 'error': '转入账户不存在'}
+    def _validate_transfer_limits(cls, account, amount):
+        if account.status != 'active':
+            return False, '账户状态异常'
         
-        if to_account.status != 'active':
-            return {'success': False, 'error': '转入账户已被冻结或注销'}
+        if amount > account.single_transfer_limit:
+            return False, f'单笔转账限额为{account.single_transfer_limit}元'
         
-        to_account.balance += transaction.amount
-        to_account.available_balance += transaction.amount
+        today = date.today()
+        if account.last_transfer_date != today:
+            account.today_transferred = Decimal('0')
         
-        return {'success': True}
-    
-    @classmethod
-    def _process_interbank_transfer(cls, transaction, from_account, to_account):
-        if to_account and to_account.bank_code == from_account.bank_code:
-            to_account.balance += transaction.amount
-            to_account.available_balance += transaction.amount
-            return {'success': True}
+        if account.today_transferred + amount > account.daily_transfer_limit:
+            remaining = account.daily_transfer_limit - account.today_transferred
+            return False, f'今日转账限额剩余{remaining}元'
         
-        current_app.logger.info(
-            f'处理跨行转账 - 交易ID: {transaction.transaction_id}, '
-            f'金额: {transaction.amount}, '
-            f'收款行: {transaction.to_bank_code}'
-        )
-        
-        return {'success': True, 'message': '跨行转账已提交'}
+        return True, None
     
     @classmethod
     def _calculate_fee(cls, amount, is_interbank):
-        if not is_interbank:
-            return Decimal('0')
+        return current_app.config['Config'].calculate_fee(amount, is_interbank)
+    
+    @classmethod
+    def _check_idempotency(cls, idempotent_key, user_id):
+        if not idempotent_key:
+            return None
         
-        fee = amount * cls.FEE_RATE
+        existing = IdempotentKey.query.filter_by(
+            idempotent_key=idempotent_key,
+            user_id=user_id
+        ).first()
         
-        if fee < cls.MIN_FEE:
-            fee = cls.MIN_FEE
-        elif fee > cls.MAX_FEE:
-            fee = cls.MAX_FEE
+        return existing
+    
+    @classmethod
+    def _get_cached_idempotent_result(cls, idempotent_record):
+        try:
+            if idempotent_record.result:
+                result = json.loads(idempotent_record.result)
+                return result, None
+        except:
+            pass
         
-        return fee.quantize(Decimal('0.01'))
+        if idempotent_record.status == 'success':
+            return {
+                'success': True,
+                'transaction_id': idempotent_record.transaction_id,
+                'status': 'completed',
+                'from_cache': True
+            }, None
+        elif idempotent_record.status == 'failed':
+            return {
+                'success': False,
+                'error': '交易处理失败',
+                'from_cache': True
+            }, None
+        else:
+            return {
+                'success': False,
+                'error': '交易正在处理中，请稍后查询',
+                'from_cache': True
+            }, None
+    
+    @classmethod
+    def _cache_idempotent_result(cls, idempotent_key, user_id, result, status):
+        try:
+            record = IdempotentKey.query.filter_by(
+                idempotent_key=idempotent_key,
+                user_id=user_id
+            ).first()
+            
+            if record:
+                record.status = status
+                record.result = json.dumps(result, ensure_ascii=False, default=str)
+                db.session.commit()
+        except Exception as e:
+            current_app.logger.error(f'cache idempotent result error: {str(e)}')
     
     @classmethod
     def get_transaction_status(cls, transaction_id, user_id=None):
-        transaction = Transaction.query.filter_by(
-            transaction_id=transaction_id
-        ).first()
-        
-        if not transaction:
-            return {'success': False, 'error': '交易不存在'}
-        
-        if user_id:
-            from_account = Account.query.get(transaction.from_account_id)
-            if not from_account or from_account.user_id != user_id:
-                to_account = Account.query.get(transaction.to_account_id)
-                if not to_account or to_account.user_id != user_id:
-                    return {'success': False, 'error': '无权查看此交易'}
-        
-        return {
-            'success': True,
-            'transaction_id': transaction.transaction_id,
-            'reference_number': transaction.reference_number,
-            'from_account': SecurityUtils.mask_sensitive_info(
-                transaction.from_account_number, 'account'
-            ),
-            'to_account': SecurityUtils.mask_sensitive_info(
-                transaction.to_account_number, 'account'
-            ),
-            'amount': float(transaction.amount),
-            'fee': float(transaction.fee),
-            'total_amount': float(transaction.amount + transaction.fee),
-            'status': transaction.transaction_status,
-            'type': transaction.transaction_type,
-            'is_interbank': transaction.is_interbank,
-            'description': transaction.description,
-            'failure_reason': transaction.failure_reason,
-            'created_at': transaction.created_at.isoformat(),
-            'processed_at': transaction.processed_at.isoformat() if transaction.processed_at else None,
-            'completed_at': transaction.completed_at.isoformat() if transaction.completed_at else None
-        }
+        try:
+            transaction = Transaction.query.filter_by(
+                transaction_id=transaction_id
+            ).first()
+            
+            if not transaction:
+                return {'success': False, 'error': '交易不存在'}
+            
+            if user_id:
+                from_account = Account.query.get(transaction.from_account_id)
+                if not from_account or from_account.user_id != user_id:
+                    to_account = Account.query.get(transaction.to_account_id)
+                    if not to_account or to_account.user_id != user_id:
+                        return {'success': False, 'error': '无权查看此交易'}
+            
+            return {
+                'success': True,
+                'transaction_id': transaction.transaction_id,
+                'reference_number': transaction.reference_number,
+                'from_account': SecurityUtils.mask_sensitive_info(
+                    transaction.from_account_number, 'account'
+                ),
+                'to_account': SecurityUtils.mask_sensitive_info(
+                    transaction.to_account_number, 'account'
+                ),
+                'amount': transaction.amount,
+                'fee': transaction.fee,
+                'total_amount': transaction.amount + transaction.fee,
+                'status': transaction.transaction_status,
+                'type': transaction.transaction_type,
+                'is_interbank': transaction.is_interbank,
+                'description': transaction.description,
+                'failure_reason': transaction.failure_reason,
+                'created_at': transaction.created_at.isoformat(),
+                'processed_at': transaction.processed_at.isoformat() if transaction.processed_at else None,
+                'completed_at': transaction.completed_at.isoformat() if transaction.completed_at else None
+            }
+            
+        except Exception as e:
+            current_app.logger.error(f'get_transaction_status error: {str(e)}')
+            return {'success': False, 'error': f'查询失败: {str(e)}'}
     
     @classmethod
     def cancel_transaction(cls, transaction_id, user_id):
-        transaction = Transaction.query.filter_by(
-            transaction_id=transaction_id
-        ).first()
-        
-        if not transaction:
-            return {'success': False, 'error': '交易不存在'}
-        
-        from_account = Account.query.get(transaction.from_account_id)
-        if not from_account or from_account.user_id != user_id:
-            return {'success': False, 'error': '无权操作此交易'}
-        
-        if transaction.transaction_status not in ['pending']:
-            return {'success': False, 'error': f'无法取消{transaction.transaction_status}状态的交易'}
-        
-        transaction.transaction_status = 'cancelled'
-        transaction.failure_reason = '用户主动取消'
-        db.session.commit()
-        
-        AuditLogger.log_transaction(transaction, 'cancel', 'success')
-        
-        return {
-            'success': True,
-            'transaction_id': transaction.transaction_id,
-            'status': 'cancelled'
-        }
+        try:
+            if not db.session.is_active:
+                db.session.rollback()
+            
+            transaction = Transaction.query.filter_by(
+                transaction_id=transaction_id
+            ).with_for_update().first()
+            
+            if not transaction:
+                return {'success': False, 'error': '交易不存在'}
+            
+            from_account = Account.query.get(transaction.from_account_id)
+            if not from_account or from_account.user_id != user_id:
+                return {'success': False, 'error': '无权操作此交易'}
+            
+            if transaction.transaction_status not in ['pending']:
+                return {'success': False, 'error': f'无法取消{transaction.transaction_status}状态的交易'}
+            
+            transaction.transaction_status = 'cancelled'
+            transaction.failure_reason = '用户主动取消'
+            db.session.commit()
+            
+            AuditLogger.log_transaction(transaction, 'cancel', 'success')
+            
+            return {
+                'success': True,
+                'transaction_id': transaction.transaction_id,
+                'status': 'cancelled'
+            }
+            
+        except Exception as e:
+            db.session.rollback()
+            current_app.logger.error(f'cancel_transaction error: {str(e)}')
+            return {'success': False, 'error': f'取消失败: {str(e)}'}
+    
+    @classmethod
+    def process_pending_settlements(cls):
+        try:
+            pending_settlements = InterbankSettlement.query.filter(
+                InterbankSettlement.status.in_([
+                    InterbankSettlement.SETTLEMENT_STATUS_PENDING,
+                    InterbankSettlement.SETTLEMENT_STATUS_FAILED,
+                    InterbankSettlement.SETTLEMENT_STATUS_TIMEOUT
+                ]),
+                InterbankSettlement.next_retry_at <= datetime.utcnow()
+            ).all()
+            
+            processed_count = 0
+            
+            for settlement in pending_settlements:
+                try:
+                    transaction = Transaction.query.filter_by(
+                        transaction_id=settlement.transaction_id
+                    ).first()
+                    
+                    if not transaction:
+                        continue
+                    
+                    from_account = Account.query.get(transaction.from_account_id)
+                    if not from_account:
+                        continue
+                    
+                    total_amount = transaction.amount + transaction.fee
+                    
+                    result = cls._execute_real_time_settlement(
+                        settlement, transaction, from_account, total_amount
+                    )
+                    
+                    if result['success']:
+                        transaction.transaction_status = 'completed'
+                        transaction.completed_at = datetime.utcnow()
+                        processed_count += 1
+                    
+                    db.session.commit()
+                    
+                except Exception as e:
+                    current_app.logger.error(
+                        f'process settlement {settlement.settlement_id} error: {str(e)}'
+                    )
+                    db.session.rollback()
+            
+            return {'success': True, 'processed_count': processed_count}
+            
+        except Exception as e:
+            current_app.logger.error(f'process_pending_settlements error: {str(e)}')
+            return {'success': False, 'error': str(e)}
 
 
 class ReceiptService:
@@ -359,9 +883,9 @@ class ReceiptService:
                 transaction.to_account_number, 'account'
             ),
             'to_bank': cls._get_bank_name(transaction.to_bank_code),
-            'amount': float(transaction.amount),
-            'fee': float(transaction.fee),
-            'total_amount': float(transaction.amount + transaction.fee),
+            'amount': transaction.amount,
+            'fee': transaction.fee,
+            'total_amount': transaction.amount + transaction.fee,
             'currency': transaction.currency,
             'status': '交易成功',
             'description': transaction.description or '',
@@ -380,32 +904,9 @@ class ReceiptService:
     
     @staticmethod
     def _get_transaction_type_text(transaction):
-        type_map = {
-            'transfer': '转账',
-            'interbank_transfer': '跨行转账',
-            'real_time_transfer': '实时转账',
-            'deposit': '存款',
-            'withdraw': '取款'
-        }
-        return type_map.get(transaction.transaction_type, '转账')
+        type_config = current_app.config.get('TRANSACTION_TYPE_CONFIG', {})
+        return type_config.get(transaction.transaction_type, {}).get('name', '转账')
     
     @staticmethod
     def _get_bank_name(bank_code):
-        bank_map = {
-            '000001': '本行',
-            '1021000': '中国工商银行',
-            '1031000': '中国农业银行',
-            '1041000': '中国银行',
-            '1051000': '中国建设银行',
-            '3012900': '交通银行',
-            '3021000': '中信银行',
-            '3031000': '中国光大银行',
-            '3041000': '华夏银行',
-            '3051000': '中国民生银行',
-            '3065810': '广发银行',
-            '3075840': '平安银行',
-            '3085840': '招商银行',
-            '3093910': '兴业银行',
-            '3102900': '上海浦东发展银行'
-        }
-        return bank_map.get(bank_code, f'银行{bank_code}')
+        return current_app.config['Config'].get_bank_name(bank_code)

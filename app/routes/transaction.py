@@ -90,8 +90,8 @@ def list_transactions():
             'transaction_id': txn.transaction_id,
             'reference_number': txn.reference_number,
             'type': txn.transaction_type,
-            'amount': float(txn.amount),
-            'fee': float(txn.fee),
+            'amount': txn.amount,
+            'fee': txn.fee,
             'direction': 'out' if is_outgoing else 'in',
             'status': txn.transaction_status,
             'from_account': SecurityUtils.mask_sensitive_info(txn.from_account_number, 'account'),
@@ -143,9 +143,9 @@ def get_transaction_detail(transaction_id):
             'transaction_id': txn.transaction_id,
             'reference_number': txn.reference_number,
             'type': txn.transaction_type,
-            'amount': float(txn.amount),
-            'fee': float(txn.fee),
-            'total_amount': float(txn.amount + txn.fee),
+            'amount': txn.amount,
+            'fee': txn.fee,
+            'total_amount': txn.amount + txn.fee,
             'currency': txn.currency,
             'direction': 'out' if is_outgoing else 'in',
             'status': txn.transaction_status,
@@ -254,7 +254,7 @@ def get_transaction_statistics():
         type_stats.append({
             'type': row[0],
             'count': row[1],
-            'total_amount': float(row[2] or 0)
+            'total_amount': row[2] or Decimal('0')
         })
     
     return jsonify({
@@ -264,9 +264,9 @@ def get_transaction_statistics():
             'start_date': start_date.isoformat(),
             'end_date': today.isoformat(),
             'total_transactions': total_transactions,
-            'total_outgoing': float(outgoing_total),
-            'total_incoming': float(incoming_total),
-            'net_flow': float(incoming_total - outgoing_total),
+            'total_outgoing': outgoing_total,
+            'total_incoming': incoming_total,
+            'net_flow': incoming_total - outgoing_total,
             'outgoing_count': outgoing_count,
             'incoming_count': incoming_count,
             'by_type': type_stats
@@ -308,7 +308,7 @@ def get_transaction_history():
             'id': txn.transaction_id,
             'date': txn.created_at.isoformat(),
             'type': txn.transaction_type,
-            'amount': float(txn.amount),
+            'amount': txn.amount,
             'direction': '支出' if is_outgoing else '收入',
             'counterparty': SecurityUtils.mask_sensitive_info(
                 txn.to_account_number if is_outgoing else txn.from_account_number, 'account'
@@ -346,7 +346,7 @@ def get_pending_transactions():
         result.append({
             'transaction_id': txn.transaction_id,
             'to_account': SecurityUtils.mask_sensitive_info(txn.to_account_number, 'account'),
-            'amount': float(txn.amount),
+            'amount': txn.amount,
             'status': txn.transaction_status,
             'created_at': txn.created_at.isoformat(),
             'needs_verification': not txn.two_factor_verified
@@ -383,9 +383,9 @@ def get_daily_limit():
         result.append({
             'account_id': acc.id,
             'account_number': SecurityUtils.mask_sensitive_info(acc.account_number, 'account'),
-            'daily_limit': float(acc.daily_transfer_limit),
-            'today_transferred': float(total_transferred),
-            'remaining_limit': float(acc.daily_transfer_limit - total_transferred),
+            'daily_limit': acc.daily_transfer_limit,
+            'today_transferred': total_transferred,
+            'remaining_limit': acc.daily_transfer_limit - total_transferred,
             'transaction_count': transaction_count,
             'date': today.isoformat()
         })

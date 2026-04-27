@@ -1,12 +1,31 @@
 import os
 import logging
+import json
+from decimal import Decimal
 from logging.handlers import RotatingFileHandler
 from flask import Flask, request, g
+from flask.json.provider import DefaultJSONProvider
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, current_user
 from flask_jwt_extended import JWTManager
 from flask_wtf.csrf import CSRFProtect
 from config import config
+
+
+class DecimalJSONProvider(DefaultJSONProvider):
+    
+    def default(self, obj):
+        if isinstance(obj, Decimal):
+            return str(obj)
+        return super().default(obj)
+
+
+class DecimalJSONEncoder(json.JSONEncoder):
+    
+    def default(self, obj):
+        if isinstance(obj, Decimal):
+            return str(obj)
+        return super().default(obj)
 
 db = SQLAlchemy()
 login_manager = LoginManager()
@@ -19,6 +38,8 @@ def create_app(config_name=None):
     
     app = Flask(__name__)
     app.config.from_object(config[config_name])
+    app.json_provider_class = DecimalJSONProvider
+    app.json = DecimalJSONProvider(app)
     
     db.init_app(app)
     login_manager.init_app(app)

@@ -46,9 +46,9 @@ def dashboard():
             'full_account_number': acc.account_number,
             'account_type': acc.account_type,
             'currency': acc.currency,
-            'balance': float(acc.balance),
-            'available_balance': float(acc.available_balance),
-            'frozen_balance': float(acc.frozen_balance),
+            'balance': acc.balance,
+            'available_balance': acc.available_balance,
+            'frozen_balance': acc.frozen_balance,
             'status': acc.status,
             'bank_code': acc.bank_code,
             'branch_name': acc.branch_name,
@@ -61,7 +61,7 @@ def dashboard():
         transaction_list.append({
             'transaction_id': txn.transaction_id,
             'type': txn.transaction_type,
-            'amount': float(txn.amount),
+            'amount': txn.amount,
             'direction': 'out' if is_outgoing else 'in',
             'status': txn.transaction_status,
             'counterparty': SecurityUtils.mask_sensitive_info(
@@ -76,8 +76,8 @@ def dashboard():
         'data': {
             'summary': {
                 'total_accounts': len(accounts),
-                'total_balance': float(total_balance),
-                'total_available': float(total_available),
+                'total_balance': total_balance,
+                'total_available': total_available,
                 'today_transactions': today_transactions
             },
             'accounts': account_list,
@@ -98,13 +98,13 @@ def list_accounts():
             'full_account_number': acc.account_number,
             'account_type': acc.account_type,
             'currency': acc.currency,
-            'balance': float(acc.balance),
-            'available_balance': float(acc.available_balance),
-            'frozen_balance': float(acc.frozen_balance),
+            'balance': acc.balance,
+            'available_balance': acc.available_balance,
+            'frozen_balance': acc.frozen_balance,
             'status': acc.status,
-            'single_transfer_limit': float(acc.single_transfer_limit),
-            'daily_transfer_limit': float(acc.daily_transfer_limit),
-            'today_transferred': float(acc.today_transferred),
+            'single_transfer_limit': acc.single_transfer_limit,
+            'daily_transfer_limit': acc.daily_transfer_limit,
+            'today_transferred': acc.today_transferred,
             'bank_code': acc.bank_code,
             'branch_name': acc.branch_name,
             'created_at': acc.created_at.isoformat()
@@ -131,14 +131,14 @@ def get_account(account_id):
             'full_account_number': acc.account_number,
             'account_type': acc.account_type,
             'currency': acc.currency,
-            'balance': float(acc.balance),
-            'available_balance': float(acc.available_balance),
-            'frozen_balance': float(acc.frozen_balance),
+            'balance': acc.balance,
+            'available_balance': acc.available_balance,
+            'frozen_balance': acc.frozen_balance,
             'status': acc.status,
-            'single_transfer_limit': float(acc.single_transfer_limit),
-            'daily_transfer_limit': float(acc.daily_transfer_limit),
-            'today_transferred': float(acc.today_transferred),
-            'remaining_daily_limit': float(acc.daily_transfer_limit - acc.today_transferred),
+            'single_transfer_limit': acc.single_transfer_limit,
+            'daily_transfer_limit': acc.daily_transfer_limit,
+            'today_transferred': acc.today_transferred,
+            'remaining_daily_limit': acc.daily_transfer_limit - acc.today_transferred,
             'bank_code': acc.bank_code,
             'branch_name': acc.branch_name,
             'created_at': acc.created_at.isoformat()
@@ -160,9 +160,9 @@ def get_balance(account_id):
         'data': {
             'account_id': acc.id,
             'account_number': SecurityUtils.mask_sensitive_info(acc.account_number, 'account'),
-            'balance': float(acc.balance),
-            'available_balance': float(acc.available_balance),
-            'frozen_balance': float(acc.frozen_balance),
+            'balance': acc.balance,
+            'available_balance': acc.available_balance,
+            'frozen_balance': acc.frozen_balance,
             'currency': acc.currency,
             'as_of': datetime.utcnow().isoformat()
         }
@@ -215,8 +215,8 @@ def get_account_transactions(account_id):
             'transaction_id': txn.transaction_id,
             'reference_number': txn.reference_number,
             'type': txn.transaction_type,
-            'amount': float(txn.amount),
-            'fee': float(txn.fee),
+            'amount': txn.amount,
+            'fee': txn.fee,
             'direction': 'out' if is_outgoing else 'in',
             'status': txn.transaction_status,
             'from_account': SecurityUtils.mask_sensitive_info(txn.from_account_number, 'account'),
@@ -259,10 +259,10 @@ def get_transfer_limits(account_id):
         'success': True,
         'data': {
             'account_id': acc.id,
-            'single_transfer_limit': float(acc.single_transfer_limit),
-            'daily_transfer_limit': float(acc.daily_transfer_limit),
-            'today_transferred': float(acc.today_transferred),
-            'remaining_daily_limit': float(acc.daily_transfer_limit - acc.today_transferred),
+            'single_transfer_limit': acc.single_transfer_limit,
+            'daily_transfer_limit': acc.daily_transfer_limit,
+            'today_transferred': acc.today_transferred,
+            'remaining_daily_limit': acc.daily_transfer_limit - acc.today_transferred,
             'last_transfer_date': acc.last_transfer_date.isoformat() if acc.last_transfer_date else None
         }
     }), 200
