@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_login import UserMixin
 from app import db
@@ -67,6 +68,7 @@ class Account(db.Model):
     branch_name = db.Column(db.String(100), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    version = db.Column(db.Integer, default=0, nullable=False)
     
     outgoing_transactions = db.relationship('Transaction', 
                                              foreign_keys='Transaction.from_account_id',
@@ -74,6 +76,11 @@ class Account(db.Model):
     incoming_transactions = db.relationship('Transaction',
                                              foreign_keys='Transaction.to_account_id',
                                              backref='to_account', lazy='dynamic')
+    
+    def lock_optimistic(self):
+        old_version = self.version
+        self.version = old_version + 1
+        return old_version
     
     def can_transfer(self, amount):
         if self.status != 'active':
@@ -84,7 +91,7 @@ class Account(db.Model):
             return False, f'单笔转账限额为{self.single_transfer_limit}'
         today = datetime.utcnow().date()
         if self.last_transfer_date != today:
-            self.today_transferred = 0
+            self.today_transferred = Decimal('0')
         if self.today_transferred + amount > self.daily_transfer_limit:
             return False, f'今日转账已达限额，剩余可转{self.daily_transfer_limit - self.today_transferred}'
         return True, None
@@ -122,6 +129,9 @@ class Transaction(db.Model):
     two_factor_verified = db.Column(db.Boolean, default=False, nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    version = db.Column(db.Integer, default=0, nullable=False)
+    trace_id = db.Column(db.String(64), nullable=True, index=True)
+    span_id = db.Column(db.String(32), nullable=True)
     
     @staticmethod
     def generate_transaction_id():
@@ -384,6 +394,9 @@ class TransactionJournal(db.Model):
     balance_before = db.Column(db.Numeric(18, 2), nullable=False)
     balance_after = db.Column(db.Numeric(18, 2), nullable=False)
     description = db.Column(db.String(200), nullable=True)
+    signature = db.Column(db.String(256), nullable=True)
+    hash_value = db.Column(db.String(128), nullable=True, index=True)
+    trace_id = db.Column(db.String(64), nullable=True, index=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
     
     __table_args__ = (
@@ -400,3 +413,180 @@ class TransactionJournal(db.Model):
     
     def __repr__(self):
         return f'<TransactionJournal {self.journal_id}>'
+
+class Outbox(db.Model):
+    __tablename__ = 'outbox'
+    
+    OUTBOX_STATUS_PENDING = 'pending'
+    OUTBOX_STATUS_PROCESSING = 'processing'
+    OUTBOX_STATUS_DELIVERED = 'delivered'
+    OUTBOX_STATUS_FAILED = 'failed'
+    
+    EVENT_TYPE_TRANSACTION_CREATED = 'transaction_created'
+    EVENT_TYPE_TRANSACTION_COMPLETED = 'transaction_completed'
+    EVENT_TYPE_TRANSACTION_FAILED = 'transaction_failed'
+    EVENT_TYPE_INTERBANK_SETTLEMENT = 'interbank_settlement'
+    EVENT_TYPE_NOTIFICATION = 'notification'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    outbox_id = db.Column(db.String(32), unique=True, nullable=False, index=True)
+    event_type = db.Column(db.String(50), nullable=False, index=True)
+    aggregate_id = db.Column(db.String(64), nullable=False, index=True)
+    aggregate_type = db.Column(db.String(50), nullable=False)
+    payload = db.Column(db.Text, nullable=False)
+    status = db.Column(db.String(20), default=OUTBOX_STATUS_PENDING, nullable=False, index=True)
+    retry_count = db.Column(db.Integer, default=0, nullable=False)
+    max_retry_count = db.Column(db.Integer, default=5, nullable=False)
+    error_message = db.Column(db.Text, nullable=True)
+    delivered_at = db.Column(db.DateTime, nullable=True)
+    next_retry_at = db.Column(db.DateTime, nullable=True, index=True)
+    trace_id = db.Column(db.String(64), nullable=True, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    
+    __table_args__ = (
+        db.Index('idx_outbox_status_created', 'status', 'created_at'),
+    )
+    
+    @staticmethod
+    def generate_outbox_id():
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.digits, k=8))
+        return f'OUT{timestamp}{random_suffix}'
+    
+    def can_retry(self):
+        return (
+            self.status in [self.OUTBOX_STATUS_PENDING, self.OUTBOX_STATUS_FAILED]
+            and self.retry_count < self.max_retry_count
+        )
+    
+    def __repr__(self):
+        return f'<Outbox {self.outbox_id} - {self.event_type}>'
+
+class TraceRecord(db.Model):
+    __tablename__ = 'trace_records'
+    
+    TRACE_STATUS_START = 'start'
+    TRACE_STATUS_SUCCESS = 'success'
+    TRACE_STATUS_ERROR = 'error'
+    TRACE_STATUS_TIMEOUT = 'timeout'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    trace_id = db.Column(db.String(64), nullable=False, index=True)
+    span_id = db.Column(db.String(32), nullable=False, index=True)
+    parent_span_id = db.Column(db.String(32), nullable=True, index=True)
+    operation_name = db.Column(db.String(100), nullable=False, index=True)
+    service_name = db.Column(db.String(50), nullable=False)
+    status = db.Column(db.String(20), default=TRACE_STATUS_START, nullable=False)
+    tags = db.Column(db.Text, nullable=True)
+    logs = db.Column(db.Text, nullable=True)
+    duration_ms = db.Column(db.Integer, nullable=True)
+    error_message = db.Column(db.Text, nullable=True)
+    start_time = db.Column(db.DateTime, nullable=False)
+    end_time = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    
+    __table_args__ = (
+        db.Index('idx_trace_span', 'trace_id', 'span_id'),
+        db.UniqueConstraint('trace_id', 'span_id', name='uq_trace_span'),
+    )
+    
+    @staticmethod
+    def generate_trace_id():
+        import uuid
+        return uuid.uuid4().hex
+    
+    @staticmethod
+    def generate_span_id():
+        import uuid
+        return uuid.uuid4().hex[:16]
+    
+    def __repr__(self):
+        return f'<TraceRecord {self.trace_id}:{self.span_id}>'
+
+class CompensationRecord(db.Model):
+    __tablename__ = 'compensation_records'
+    
+    COMPENSATION_STATUS_PENDING = 'pending'
+    COMPENSATION_STATUS_PROCESSING = 'processing'
+    COMPENSATION_STATUS_SUCCESS = 'success'
+    COMPENSATION_STATUS_FAILED = 'failed'
+    COMPENSATION_STATUS_MANUAL = 'manual'
+    
+    COMPENSATION_TYPE_REVERSAL = 'reversal'
+    COMPENSATION_TYPE_REFUND = 'refund'
+    COMPENSATION_TYPE_ADJUSTMENT = 'adjustment'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    compensation_id = db.Column(db.String(32), unique=True, nullable=False, index=True)
+    transaction_id = db.Column(db.String(32), db.ForeignKey('transactions.transaction_id'), nullable=False, index=True)
+    settlement_id = db.Column(db.String(32), db.ForeignKey('interbank_settlements.settlement_id'), nullable=True, index=True)
+    compensation_type = db.Column(db.String(30), nullable=False, index=True)
+    status = db.Column(db.String(20), default=COMPENSATION_STATUS_PENDING, nullable=False, index=True)
+    reason = db.Column(db.String(500), nullable=False)
+    reason_code = db.Column(db.String(50), nullable=True)
+    amount = db.Column(db.Numeric(18, 2), nullable=False)
+    account_id = db.Column(db.Integer, db.ForeignKey('accounts.id'), nullable=False, index=True)
+    journal_id = db.Column(db.String(32), db.ForeignKey('transaction_journals.journal_id'), nullable=True, index=True)
+    retry_count = db.Column(db.Integer, default=0, nullable=False)
+    max_retry_count = db.Column(db.Integer, default=3, nullable=False)
+    error_message = db.Column(db.Text, nullable=True)
+    next_retry_at = db.Column(db.DateTime, nullable=True, index=True)
+    trace_id = db.Column(db.String(64), nullable=True, index=True)
+    processed_at = db.Column(db.DateTime, nullable=True)
+    completed_at = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    
+    __table_args__ = (
+        db.Index('idx_compensation_transaction_status', 'transaction_id', 'status'),
+    )
+    
+    @staticmethod
+    def generate_compensation_id():
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.digits, k=8))
+        return f'CMP{timestamp}{random_suffix}'
+    
+    def can_retry(self):
+        return (
+            self.status in [self.COMPENSATION_STATUS_PENDING, self.COMPENSATION_STATUS_FAILED]
+            and self.retry_count < self.max_retry_count
+        )
+    
+    def __repr__(self):
+        return f'<CompensationRecord {self.compensation_id}>'
+
+class DistributedLock(db.Model):
+    __tablename__ = 'distributed_locks'
+    
+    LOCK_STATUS_LOCKED = 'locked'
+    LOCK_STATUS_RELEASED = 'released'
+    LOCK_STATUS_EXPIRED = 'expired'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    lock_key = db.Column(db.String(255), unique=True, nullable=False, index=True)
+    lock_owner = db.Column(db.String(100), nullable=False)
+    status = db.Column(db.String(20), default=LOCK_STATUS_LOCKED, nullable=False, index=True)
+    acquired_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+    released_at = db.Column(db.DateTime, nullable=True)
+    trace_id = db.Column(db.String(64), nullable=True)
+    
+    __table_args__ = (
+        db.Index('idx_distributed_lock_status_expiry', 'status', 'expires_at'),
+    )
+    
+    def is_locked(self):
+        from datetime import datetime as dt
+        return (
+            self.status == self.LOCK_STATUS_LOCKED
+            and dt.utcnow() < self.expires_at
+        )
+    
+    def __repr__(self):
+        return f'<DistributedLock {self.lock_key}>'
