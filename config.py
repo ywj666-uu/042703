@@ -197,6 +197,70 @@ class Config:
     RECONCILIATION_TIME = '02:00'
     RECONCILIATION_AUTO_RUN = True
     
+    RISK_ENGINE_ENABLED = True
+    RISK_ENGINE_MODEL_TYPE = 'ensemble'
+    RISK_ML_MODEL_PATH = 'models/risk_model.pkl'
+    RISK_ANOMALY_DETECTION_ENABLED = True
+    RISK_IP_GEOLOCATION_ENABLED = True
+    RISK_HIGH_AMOUNT_THRESHOLD = Decimal('50000')
+    RISK_CRITICAL_AMOUNT_THRESHOLD = Decimal('200000')
+    RISK_BLOCK_THRESHOLD = 70
+    RISK_VERIFICATION_THRESHOLD = 30
+    
+    MFA_ENABLED = True
+    MFA_SMS_ENABLED = True
+    MFA_TOTP_ENABLED = True
+    MFA_BIOMETRIC_ENABLED = False
+    MFA_VERIFICATION_TIMEOUT = 300
+    MFA_MAX_ATTEMPTS = 3
+    MFA_HIGH_RISK_ALWAYS_REQUIRED = True
+    MFA_INTERBANK_ALWAYS_REQUIRED = True
+    
+    PAYEE_WHITELIST_ENABLED = True
+    PAYEE_COOLDOWN_HOURS = 24
+    PAYEE_COOLDOWN_MAX_AMOUNT = Decimal('5000')
+    PAYEE_AUTO_APPROVE_AFTER_TRANSACTIONS = 3
+    PAYEE_VERIFICATION_REQUIRED = True
+    
+    VIRTUAL_ACCOUNT_ENABLED = True
+    VIRTUAL_ACCOUNT_MAX_COUNT = 10
+    VIRTUAL_ACCOUNT_DEFAULT_NAME = '默认账户'
+    VIRTUAL_ACCOUNT_TYPES = {
+        'savings': {'name': '储蓄账户', 'icon': 'piggy-bank'},
+        'consumption': {'name': '消费账户', 'icon': 'credit-card'},
+        'investment': {'name': '投资账户', 'icon': 'chart-line'},
+        'emergency': {'name': '应急账户', 'icon': 'shield'},
+        'education': {'name': '教育账户', 'icon': 'graduation-cap'},
+        'travel': {'name': '旅行账户', 'icon': 'plane'},
+        'custom': {'name': '自定义账户', 'icon': 'folder'}
+    }
+    VIRTUAL_ACCOUNT_INTERNAL_TRANSFER_FEE = Decimal('0.00')
+    
+    EXCHANGE_RATE_ENABLED = True
+    EXCHANGE_RATE_API_PROVIDER = 'mock'
+    EXCHANGE_RATE_API_URL = ''
+    EXCHANGE_RATE_API_KEY = os.environ.get('EXCHANGE_RATE_API_KEY', '')
+    EXCHANGE_RATE_UPDATE_INTERVAL_MINUTES = 60
+    EXCHANGE_RATE_CACHE_TTL_MINUTES = 30
+    SUPPORTED_CURRENCIES = {
+        'CNY': {'name': '人民币', 'symbol': '¥', 'decimal_places': 2},
+        'USD': {'name': '美元', 'symbol': '$', 'decimal_places': 2},
+        'EUR': {'name': '欧元', 'symbol': '€', 'decimal_places': 2},
+        'GBP': {'name': '英镑', 'symbol': '£', 'decimal_places': 2},
+        'JPY': {'name': '日元', 'symbol': '¥', 'decimal_places': 0},
+        'HKD': {'name': '港币', 'symbol': 'HK$', 'decimal_places': 2},
+        'SGD': {'name': '新加坡元', 'symbol': 'S$', 'decimal_places': 2},
+        'AUD': {'name': '澳大利亚元', 'symbol': 'A$', 'decimal_places': 2},
+        'CAD': {'name': '加拿大元', 'symbol': 'C$', 'decimal_places': 2},
+        'CHF': {'name': '瑞士法郎', 'symbol': 'Fr', 'decimal_places': 2}
+    }
+    DEFAULT_CURRENCY = 'CNY'
+    
+    CROSS_BORDER_TRANSFER_ENABLED = True
+    CROSS_BORDER_FEE_RATE = Decimal('0.005')
+    CROSS_BORDER_MIN_FEE = Decimal('50.00')
+    CROSS_BORDER_MAX_FEE = Decimal('500.00')
+    
     BANK_CONFIG = BANK_CONFIG
     TRANSACTION_TYPE_CONFIG = TRANSACTION_TYPE_CONFIG
     

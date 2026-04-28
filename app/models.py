@@ -590,3 +590,447 @@ class DistributedLock(db.Model):
     
     def __repr__(self):
         return f'<DistributedLock {self.lock_key}>'
+
+
+class VirtualAccount(db.Model):
+    __tablename__ = 'virtual_accounts'
+    
+    ACCOUNT_TYPE_SAVINGS = 'savings'
+    ACCOUNT_TYPE_CONSUMPTION = 'consumption'
+    ACCOUNT_TYPE_INVESTMENT = 'investment'
+    ACCOUNT_TYPE_EMERGENCY = 'emergency'
+    ACCOUNT_TYPE_EDUCATION = 'education'
+    ACCOUNT_TYPE_TRAVEL = 'travel'
+    ACCOUNT_TYPE_CUSTOM = 'custom'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    virtual_account_id = db.Column(db.String(32), unique=True, nullable=False, index=True)
+    parent_account_id = db.Column(db.Integer, db.ForeignKey('accounts.id'), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    account_name = db.Column(db.String(100), nullable=False)
+    account_type = db.Column(db.String(20), default=ACCOUNT_TYPE_CUSTOM, nullable=False, index=True)
+    currency = db.Column(db.String(10), default='CNY', nullable=False)
+    balance = db.Column(db.Numeric(18, 2), default=Decimal('0.00'), nullable=False)
+    available_balance = db.Column(db.Numeric(18, 2), default=Decimal('0.00'), nullable=False)
+    frozen_balance = db.Column(db.Numeric(18, 2), default=Decimal('0.00'), nullable=False)
+    status = db.Column(db.String(20), default='active', nullable=False)
+    is_default = db.Column(db.Boolean, default=False, nullable=False)
+    color = db.Column(db.String(7), default='#3B82F6', nullable=True)
+    icon = db.Column(db.String(50), default='folder', nullable=True)
+    target_amount = db.Column(db.Numeric(18, 2), nullable=True)
+    description = db.Column(db.String(500), nullable=True)
+    version = db.Column(db.Integer, default=0, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    
+    parent_account = db.relationship('Account', backref='virtual_accounts')
+    
+    __table_args__ = (
+        db.UniqueConstraint('parent_account_id', 'account_name', name='uq_virtual_account_name'),
+        db.Index('idx_virtual_account_parent_type', 'parent_account_id', 'account_type'),
+    )
+    
+    @staticmethod
+    def generate_virtual_account_id():
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.digits, k=6))
+        return f'V{timestamp}{random_suffix}'
+    
+    def lock_optimistic(self):
+        old_version = self.version
+        self.version = old_version + 1
+        return old_version
+    
+    def can_transfer(self, amount):
+        if self.status != 'active':
+            return False, '虚拟账户状态异常'
+        if amount > self.available_balance:
+            return False, '余额不足'
+        return True, None
+    
+    def __repr__(self):
+        return f'<VirtualAccount {self.virtual_account_id} - {self.account_name}>'
+
+
+class InternalTransfer(db.Model):
+    __tablename__ = 'internal_transfers'
+    
+    TRANSFER_TYPE_VIRTUAL_TO_VIRTUAL = 'virtual_to_virtual'
+    TRANSFER_TYPE_VIRTUAL_TO_MAIN = 'virtual_to_main'
+    TRANSFER_TYPE_MAIN_TO_VIRTUAL = 'main_to_virtual'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    transfer_id = db.Column(db.String(32), unique=True, nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    from_account_type = db.Column(db.String(20), nullable=False)
+    from_account_id = db.Column(db.Integer, nullable=False)
+    to_account_type = db.Column(db.String(20), nullable=False)
+    to_account_id = db.Column(db.Integer, nullable=False)
+    amount = db.Column(db.Numeric(18, 2), nullable=False)
+    currency = db.Column(db.String(10), default='CNY', nullable=False)
+    transfer_type = db.Column(db.String(30), nullable=False)
+    description = db.Column(db.String(200), nullable=True)
+    status = db.Column(db.String(20), default='pending', nullable=False)
+    failure_reason = db.Column(db.String(200), nullable=True)
+    completed_at = db.Column(db.DateTime, nullable=True)
+    trace_id = db.Column(db.String(64), nullable=True, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    
+    @staticmethod
+    def generate_transfer_id():
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.digits, k=6))
+        return f'IT{timestamp}{random_suffix}'
+    
+    def __repr__(self):
+        return f'<InternalTransfer {self.transfer_id}>'
+
+
+class PayeeWhitelist(db.Model):
+    __tablename__ = 'payee_whitelist'
+    
+    STATUS_PENDING = 'pending'
+    STATUS_APPROVED = 'approved'
+    STATUS_REJECTED = 'rejected'
+    STATUS_COOLDOWN = 'cooldown'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    whitelist_id = db.Column(db.String(32), unique=True, nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    payee_account_number = db.Column(db.String(20), nullable=False, index=True)
+    payee_name = db.Column(db.String(100), nullable=False)
+    payee_bank_code = db.Column(db.String(10), nullable=True)
+    payee_bank_name = db.Column(db.String(100), nullable=True)
+    status = db.Column(db.String(20), default=STATUS_COOLDOWN, nullable=False, index=True)
+    is_verified = db.Column(db.Boolean, default=False, nullable=False)
+    cooldown_until = db.Column(db.DateTime, nullable=False, index=True)
+    max_transfer_amount = db.Column(db.Numeric(18, 2), nullable=True)
+    total_transfer_count = db.Column(db.Integer, default=0, nullable=False)
+    total_transfer_amount = db.Column(db.Numeric(18, 2), default=Decimal('0.00'), nullable=False)
+    last_transfer_at = db.Column(db.DateTime, nullable=True)
+    alias = db.Column(db.String(50), nullable=True)
+    notes = db.Column(db.String(500), nullable=True)
+    approved_at = db.Column(db.DateTime, nullable=True)
+    approved_by = db.Column(db.String(80), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    
+    __table_args__ = (
+        db.UniqueConstraint('user_id', 'payee_account_number', name='uq_user_payee'),
+        db.Index('idx_user_payee_status', 'user_id', 'status'),
+    )
+    
+    @staticmethod
+    def generate_whitelist_id():
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.digits, k=6))
+        return f'PW{timestamp}{random_suffix}'
+    
+    def is_in_cooldown(self):
+        if self.status != self.STATUS_COOLDOWN:
+            return False
+        return datetime.utcnow() < self.cooldown_until
+    
+    def can_transfer(self, amount):
+        if self.status == self.STATUS_REJECTED:
+            return False, '收款人已被拒绝'
+        
+        if self.is_in_cooldown():
+            from flask import current_app
+            cooldown_max = current_app.config.get('PAYEE_COOLDOWN_MAX_AMOUNT', Decimal('5000'))
+            if amount > cooldown_max:
+                return False, f'冷却期内单笔限额为{cooldown_max}元'
+        
+        if self.max_transfer_amount and amount > self.max_transfer_amount:
+            return False, f'单笔限额为{self.max_transfer_amount}元'
+        
+        return True, None
+    
+    def __repr__(self):
+        return f'<PayeeWhitelist {self.payee_account_number} - {self.status}>'
+
+
+class RiskEvent(db.Model):
+    __tablename__ = 'risk_events'
+    
+    EVENT_TYPE_ANOMALY = 'anomaly'
+    EVENT_TYPE_HIGH_AMOUNT = 'high_amount'
+    EVENT_TYPE_NEW_LOCATION = 'new_location'
+    EVENT_TYPE_NEW_DEVICE = 'new_device'
+    EVENT_TYPE_UNUSUAL_TIME = 'unusual_time'
+    EVENT_TYPE_HIGH_FREQUENCY = 'high_frequency'
+    EVENT_TYPE_NEW_PAYEE = 'new_payee'
+    EVENT_TYPE_CROSS_BORDER = 'cross_border'
+    
+    SEVERITY_LOW = 'low'
+    SEVERITY_MEDIUM = 'medium'
+    SEVERITY_HIGH = 'high'
+    SEVERITY_CRITICAL = 'critical'
+    
+    STATUS_PENDING = 'pending'
+    STATUS_REVIEWED = 'reviewed'
+    STATUS_APPROVED = 'approved'
+    STATUS_REJECTED = 'rejected'
+    STATUS_BLOCKED = 'blocked'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    risk_event_id = db.Column(db.String(32), unique=True, nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('accounts.id'), nullable=True, index=True)
+    transaction_id = db.Column(db.String(32), db.ForeignKey('transactions.transaction_id'), nullable=True, index=True)
+    event_type = db.Column(db.String(30), nullable=False, index=True)
+    severity = db.Column(db.String(20), default=SEVERITY_MEDIUM, nullable=False, index=True)
+    risk_score = db.Column(db.Integer, nullable=False)
+    status = db.Column(db.String(20), default=STATUS_PENDING, nullable=False, index=True)
+    detection_method = db.Column(db.String(50), nullable=True)
+    model_name = db.Column(db.String(100), nullable=True)
+    model_version = db.Column(db.String(20), nullable=True)
+    anomaly_score = db.Column(db.Float, nullable=True)
+    confidence = db.Column(db.Float, nullable=True)
+    event_details = db.Column(db.Text, nullable=True)
+    ip_address = db.Column(db.String(45), nullable=True)
+    location = db.Column(db.String(100), nullable=True)
+    device_info = db.Column(db.String(200), nullable=True)
+    amount = db.Column(db.Numeric(18, 2), nullable=True)
+    reviewed_by = db.Column(db.String(80), nullable=True)
+    reviewed_at = db.Column(db.DateTime, nullable=True)
+    review_notes = db.Column(db.Text, nullable=True)
+    action_taken = db.Column(db.String(100), nullable=True)
+    trace_id = db.Column(db.String(64), nullable=True, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    
+    __table_args__ = (
+        db.Index('idx_risk_user_status', 'user_id', 'status'),
+        db.Index('idx_risk_severity_created', 'severity', 'created_at'),
+    )
+    
+    @staticmethod
+    def generate_risk_event_id():
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.digits, k=6))
+        return f'RE{timestamp}{random_suffix}'
+    
+    def get_details(self):
+        if self.event_details:
+            try:
+                return json.loads(self.event_details)
+            except:
+                return {'raw': self.event_details}
+        return {}
+    
+    def __repr__(self):
+        return f'<RiskEvent {self.risk_event_id} - {self.event_type}>'
+
+
+class MfaVerification(db.Model):
+    __tablename__ = 'mfa_verifications'
+    
+    METHOD_SMS = 'sms'
+    METHOD_TOTP = 'totp'
+    METHOD_EMAIL = 'email'
+    METHOD_BIOMETRIC = 'biometric'
+    METHOD_HARDWARE_KEY = 'hardware_key'
+    
+    PURPOSE_LOGIN = 'login'
+    PURPOSE_TRANSFER = 'transfer'
+    PURPOSE_PASSWORD_RESET = 'password_reset'
+    PURPOSE_ACCOUNT_SETUP = 'account_setup'
+    PURPOSE_PROFILE_UPDATE = 'profile_update'
+    
+    STATUS_PENDING = 'pending'
+    STATUS_VERIFIED = 'verified'
+    STATUS_EXPIRED = 'expired'
+    STATUS_FAILED = 'failed'
+    STATUS_LOCKED = 'locked'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    verification_id = db.Column(db.String(32), unique=True, nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    method = db.Column(db.String(20), nullable=False, index=True)
+    purpose = db.Column(db.String(30), nullable=False, index=True)
+    code = db.Column(db.String(100), nullable=True)
+    challenge = db.Column(db.Text, nullable=True)
+    status = db.Column(db.String(20), default=STATUS_PENDING, nullable=False, index=True)
+    attempts = db.Column(db.Integer, default=0, nullable=False)
+    max_attempts = db.Column(db.Integer, default=3, nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+    verified_at = db.Column(db.DateTime, nullable=True)
+    transaction_id = db.Column(db.String(32), nullable=True, index=True)
+    context_data = db.Column(db.Text, nullable=True)
+    ip_address = db.Column(db.String(45), nullable=True)
+    user_agent = db.Column(db.String(200), nullable=True)
+    device_id = db.Column(db.String(100), nullable=True)
+    trace_id = db.Column(db.String(64), nullable=True, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    
+    __table_args__ = (
+        db.Index('idx_mfa_user_purpose', 'user_id', 'purpose'),
+        db.Index('idx_mfa_transaction', 'transaction_id'),
+    )
+    
+    @staticmethod
+    def generate_verification_id():
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.digits, k=6))
+        return f'MF{timestamp}{random_suffix}'
+    
+    def get_context(self):
+        if self.context_data:
+            try:
+                return json.loads(self.context_data)
+            except:
+                return {'raw': self.context_data}
+        return {}
+    
+    def is_expired(self):
+        return datetime.utcnow() > self.expires_at
+    
+    def is_locked(self):
+        return self.status == self.STATUS_LOCKED or self.attempts >= self.max_attempts
+    
+    def __repr__(self):
+        return f'<MfaVerification {self.verification_id} - {self.method}>'
+
+
+class ExchangeRate(db.Model):
+    __tablename__ = 'exchange_rates'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    rate_id = db.Column(db.String(32), unique=True, nullable=False, index=True)
+    base_currency = db.Column(db.String(10), nullable=False, index=True)
+    target_currency = db.Column(db.String(10), nullable=False, index=True)
+    rate = db.Column(db.Numeric(18, 6), nullable=False)
+    buy_rate = db.Column(db.Numeric(18, 6), nullable=True)
+    sell_rate = db.Column(db.Numeric(18, 6), nullable=True)
+    source = db.Column(db.String(50), nullable=True)
+    is_latest = db.Column(db.Boolean, default=True, nullable=False, index=True)
+    valid_from = db.Column(db.DateTime, nullable=False, index=True)
+    valid_until = db.Column(db.DateTime, nullable=True)
+    trace_id = db.Column(db.String(64), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    
+    __table_args__ = (
+        db.UniqueConstraint('base_currency', 'target_currency', 'valid_from', name='uq_rate_currency_time'),
+        db.Index('idx_rate_latest_pair', 'is_latest', 'base_currency', 'target_currency'),
+    )
+    
+    @staticmethod
+    def generate_rate_id():
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.digits, k=6))
+        return f'ER{timestamp}{random_suffix}'
+    
+    def __repr__(self):
+        return f'<ExchangeRate {self.base_currency}/{self.target_currency} = {self.rate}>'
+
+
+class CurrencyConversion(db.Model):
+    __tablename__ = 'currency_conversions'
+    
+    STATUS_PENDING = 'pending'
+    STATUS_COMPLETED = 'completed'
+    STATUS_FAILED = 'failed'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    conversion_id = db.Column(db.String(32), unique=True, nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    from_account_id = db.Column(db.Integer, db.ForeignKey('accounts.id'), nullable=True, index=True)
+    to_account_id = db.Column(db.Integer, db.ForeignKey('accounts.id'), nullable=True, index=True)
+    from_currency = db.Column(db.String(10), nullable=False)
+    to_currency = db.Column(db.String(10), nullable=False)
+    from_amount = db.Column(db.Numeric(18, 2), nullable=False)
+    to_amount = db.Column(db.Numeric(18, 2), nullable=False)
+    exchange_rate = db.Column(db.Numeric(18, 6), nullable=False)
+    fee = db.Column(db.Numeric(18, 2), default=Decimal('0.00'), nullable=False)
+    total_amount = db.Column(db.Numeric(18, 2), nullable=False)
+    rate_id = db.Column(db.Integer, db.ForeignKey('exchange_rates.id'), nullable=True)
+    transaction_id = db.Column(db.String(32), db.ForeignKey('transactions.transaction_id'), nullable=True, index=True)
+    status = db.Column(db.String(20), default=STATUS_PENDING, nullable=False, index=True)
+    failure_reason = db.Column(db.String(200), nullable=True)
+    completed_at = db.Column(db.DateTime, nullable=True)
+    trace_id = db.Column(db.String(64), nullable=True, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    
+    @staticmethod
+    def generate_conversion_id():
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.digits, k=6))
+        return f'CC{timestamp}{random_suffix}'
+    
+    def __repr__(self):
+        return f'<CurrencyConversion {self.conversion_id}>'
+
+
+class CrossBorderTransaction(db.Model):
+    __tablename__ = 'cross_border_transactions'
+    
+    STATUS_PENDING = 'pending'
+    STATUS_PROCESSING = 'processing'
+    STATUS_COMPLETED = 'completed'
+    STATUS_FAILED = 'failed'
+    STATUS_HELD = 'held'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    cbt_id = db.Column(db.String(32), unique=True, nullable=False, index=True)
+    transaction_id = db.Column(db.String(32), db.ForeignKey('transactions.transaction_id'), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    from_country = db.Column(db.String(10), nullable=False)
+    to_country = db.Column(db.String(10), nullable=False)
+    from_currency = db.Column(db.String(10), nullable=False)
+    to_currency = db.Column(db.String(10), nullable=False)
+    original_amount = db.Column(db.Numeric(18, 2), nullable=False)
+    converted_amount = db.Column(db.Numeric(18, 2), nullable=False)
+    exchange_rate = db.Column(db.Numeric(18, 6), nullable=False)
+    fee_amount = db.Column(db.Numeric(18, 2), nullable=False)
+    fee_currency = db.Column(db.String(10), default='CNY', nullable=False)
+    intermediary_bank = db.Column(db.String(100), nullable=True)
+    intermediary_bank_swift = db.Column(db.String(20), nullable=True)
+    beneficiary_bank_swift = db.Column(db.String(20), nullable=True)
+    beneficiary_iban = db.Column(db.String(34), nullable=True)
+    purpose_code = db.Column(db.String(20), nullable=True)
+    declaration_details = db.Column(db.Text, nullable=True)
+    compliance_check_passed = db.Column(db.Boolean, default=False, nullable=False)
+    compliance_check_details = db.Column(db.Text, nullable=True)
+    external_reference = db.Column(db.String(100), nullable=True)
+    status = db.Column(db.String(20), default=STATUS_PENDING, nullable=False, index=True)
+    failure_reason = db.Column(db.String(500), nullable=True)
+    processed_at = db.Column(db.DateTime, nullable=True)
+    completed_at = db.Column(db.DateTime, nullable=True)
+    trace_id = db.Column(db.String(64), nullable=True, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    
+    __table_args__ = (
+        db.Index('idx_cbt_user_status', 'user_id', 'status'),
+        db.Index('idx_cbt_country', 'from_country', 'to_country'),
+    )
+    
+    @staticmethod
+    def generate_cbt_id():
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.digits, k=6))
+        return f'CB{timestamp}{random_suffix}'
+    
+    def __repr__(self):
+        return f'<CrossBorderTransaction {self.cbt_id}>'
+
