@@ -1,8 +1,10 @@
 import json
 import hashlib
+import logging
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Dict, List, Optional, Any, Tuple
+from dataclasses import dataclass, field
 from flask import current_app
 
 try:
@@ -28,15 +30,52 @@ from app.models import (
 )
 from app.utils.logger import SecurityLogger
 
+from app.services.feature_engine_service import (
+    FeatureEngine,
+    PrivacyProtector,
+    DataMaskingLevel,
+    feature_engine,
+    privacy_protector
+)
+from app.services.circuit_breaker_service import (
+    CircuitBreakerManager,
+    FallbackStrategy,
+    with_circuit_breaker,
+    circuit_manager
+)
+from app.services.config_center_service import (
+    DynamicConfigCenter,
+    ConfigChangeEvent,
+    config_center,
+    get_risk_threshold
+)
+from app.services.model_explanation_service import (
+    ModelExplanationLogger,
+    ModelExplanation,
+    FEATURE_METADATA
+)
+
+logger = logging.getLogger(__name__)
+
 
 class RiskModel:
-    def __init__(self):
+    def __init__(self, config_center_ref: DynamicConfigCenter):
         self.model = None
         self.scaler = None
         self.is_trained = False
-        self.threshold = 0.7
-        self.model_version = '1.0.0'
-        self.model_name = 'ensemble_risk_model'
+        self.config_center = config_center_ref
+        self._load_thresholds()
+        
+        self.model_version = '2.0.0'
+        self.model_name = 'ensemble_risk_model_v2'
+    
+    def _load_thresholds(self):
+        self.threshold = self.config_center.get('RISK_MODEL_THRESHOLD', 0.7)
+    
+    def on_config_change(self, event: ConfigChangeEvent):
+        if event.key == 'RISK_MODEL_THRESHOLD':
+            self.threshold = event.new_value
+            logger.info(f'RiskModel threshold updated: {event.old_value} -> {event.new_value}')
     
     def predict(self, features: List[float]) -> Tuple[float, str]:
         if not self.is_trained or not HAS_SKLEARN:
@@ -47,17 +86,10 @@ class RiskModel:
             risk_score = self.model.predict_proba(features_scaled)[0][1]
             risk_score = risk_score * 100
             
-            if risk_score >= 70:
-                return risk_score, 'critical'
-            elif risk_score >= 50:
-                return risk_score, 'high'
-            elif risk_score >= 30:
-                return risk_score, 'medium'
-            else:
-                return risk_score, 'low'
-                
+            return self._score_to_level(risk_score)
+            
         except Exception as e:
-            current_app.logger.error(f'ML model prediction error: {str(e)}')
+            logger.error(f'ML model prediction error: {str(e)}')
             return self._rule_based_predict(features)
     
     def _rule_based_predict(self, features: List[float]) -> Tuple[float, str]:
@@ -66,62 +98,95 @@ class RiskModel:
         
         risk_score = 0.0
         
-        if features[0] > 100000:
-            risk_score += 35
-        elif features[0] > 50000:
-            risk_score += 20
-        elif features[0] > 10000:
-            risk_score += 10
+        critical_amount_threshold = float(
+            self.config_center.get('RISK_CRITICAL_AMOUNT_THRESHOLD', Decimal('200000'))
+        )
+        high_amount_threshold = float(
+            self.config_center.get('RISK_HIGH_AMOUNT_THRESHOLD', Decimal('50000'))
+        )
         
-        if features[1] > 10:
-            risk_score += 25
-        elif features[1] > 5:
-            risk_score += 15
+        critical_amount_score = self.config_center.get('RISK_AMOUNT_SCORE_CRITICAL', 35)
+        high_amount_score = self.config_center.get('RISK_AMOUNT_SCORE_HIGH', 20)
         
+        if features[0] > critical_amount_threshold:
+            risk_score += critical_amount_score
+        elif features[0] > high_amount_threshold:
+            risk_score += high_amount_score
+        
+        high_freq_threshold = self.config_center.get('RISK_HIGH_FREQUENCY_THRESHOLD', 10)
+        moderate_freq_threshold = self.config_center.get('RISK_MODERATE_FREQUENCY_THRESHOLD', 5)
+        high_freq_score = self.config_center.get('RISK_HIGH_FREQUENCY_SCORE', 25)
+        moderate_freq_score = self.config_center.get('RISK_MODERATE_FREQUENCY_SCORE', 15)
+        
+        if features[1] >= high_freq_threshold:
+            risk_score += high_freq_score
+        elif features[1] >= moderate_freq_threshold:
+            risk_score += moderate_freq_score
+        
+        new_payee_score = self.config_center.get('RISK_NEW_PAYEE_SCORE', 15)
         if features[2] == 1:
-            risk_score += 15
+            risk_score += new_payee_score
         
+        unusual_time_score = self.config_center.get('RISK_UNUSUAL_TIME_SCORE', 15)
         hour = int(features[3]) if features[3] >= 0 else 0
         if hour < 6 or hour >= 23:
-            risk_score += 20
-        elif hour >= 22:
-            risk_score += 10
+            risk_score += unusual_time_score
         
+        new_location_score = self.config_center.get('RISK_NEW_LOCATION_SCORE', 25)
         if features[4] == 1:
-            risk_score += 25
+            risk_score += new_location_score
         
+        new_device_score = self.config_center.get('RISK_NEW_DEVICE_SCORE', 15)
         if features[5] == 1:
-            risk_score += 20
+            risk_score += new_device_score
         
         if features[6] == 1:
-            risk_score += 15
+            risk_score += unusual_time_score
         
-        if features[7] > 3:
+        if features[7] > 30:
             risk_score += 10
         
-        if features[8] > 3:
-            risk_score += 15
+        zscore_threshold = self.config_center.get('RISK_ZSCORE_UNUSUAL_THRESHOLD', 2.0)
+        if features[8] > zscore_threshold:
+            risk_score += min(features[8] * 5, 20)
         
+        cross_border_score = self.config_center.get('RISK_CROSS_BORDER_SCORE', 30)
         if features[9] == 1:
-            risk_score += 30
+            risk_score += cross_border_score
         
         risk_score = min(risk_score, 100)
         
-        if risk_score >= 70:
+        return self._score_to_level(risk_score)
+    
+    def _score_to_level(self, risk_score: float) -> Tuple[float, str]:
+        block_threshold = self.config_center.get('RISK_BLOCK_THRESHOLD', 70)
+        approval_threshold = self.config_center.get('RISK_APPROVAL_THRESHOLD', 50)
+        verify_threshold = self.config_center.get('RISK_VERIFICATION_THRESHOLD', 30)
+        
+        if risk_score >= block_threshold:
             return risk_score, 'critical'
-        elif risk_score >= 50:
+        elif risk_score >= approval_threshold:
             return risk_score, 'high'
-        elif risk_score >= 30:
+        elif risk_score >= verify_threshold:
             return risk_score, 'medium'
         else:
             return risk_score, 'low'
 
 
 class AnomalyDetector:
-    def __init__(self):
+    def __init__(self, config_center_ref: DynamicConfigCenter):
         self.model = None
         self.is_trained = False
-        self.contamination = 0.05
+        self.config_center = config_center_ref
+        self._load_config()
+    
+    def _load_config(self):
+        self.contamination = self.config_center.get('RISK_ANOMALY_CONTAMINATION', 0.05)
+    
+    def on_config_change(self, event: ConfigChangeEvent):
+        if event.key == 'RISK_ANOMALY_CONTAMINATION':
+            self.contamination = event.new_value
+            logger.info(f'AnomalyDetector contamination updated: {event.old_value} -> {event.new_value}')
     
     def detect(self, features: List[float]) -> Tuple[float, bool]:
         if not HAS_SKLEARN or not self.is_trained:
@@ -135,35 +200,35 @@ class AnomalyDetector:
             
             return normalized_score, is_anomaly
         except Exception as e:
-            current_app.logger.error(f'Anomaly detection error: {str(e)}')
+            logger.error(f'Anomaly detection error: {str(e)}')
             return self._simple_anomaly_detect(features)
     
     def _simple_anomaly_detect(self, features: List[float]) -> Tuple[float, bool]:
         anomaly_score = 0.0
-        anomaly_flags = []
         
         if len(features) < 10:
             return 0.0, False
         
-        if features[0] > 100000:
-            anomaly_score += 30
-            anomaly_flags.append('extreme_high_amount')
+        critical_amount_threshold = float(
+            self.config_center.get('RISK_CRITICAL_AMOUNT_THRESHOLD', Decimal('200000'))
+        )
+        high_freq_threshold = self.config_center.get('RISK_HIGH_FREQUENCY_THRESHOLD', 10)
+        anomaly_score_add = self.config_center.get('RISK_ANOMALY_SCORE', 25)
         
-        if features[1] > 15:
+        if features[0] > critical_amount_threshold:
+            anomaly_score += 30
+        
+        if features[1] >= high_freq_threshold:
             anomaly_score += 25
-            anomaly_flags.append('high_frequency')
         
         if features[4] == 1:
             anomaly_score += 20
-            anomaly_flags.append('new_location')
         
         if features[5] == 1:
             anomaly_score += 15
-            anomaly_flags.append('new_device')
         
         if features[9] == 1:
             anomaly_score += 25
-            anomaly_flags.append('cross_border')
         
         is_anomaly = anomaly_score >= 50
         
@@ -176,9 +241,9 @@ class UserBehaviorProfile:
         self.avg_transaction_amount = Decimal('0')
         self.std_transaction_amount = Decimal('0')
         self.transaction_frequency_hourly = 0.0
-        self.common_locations: List[str] = []
-        self.common_devices: List[str] = []
-        self.trusted_payees: List[str] = []
+        self._common_locations_hashed: List[str] = []
+        self._common_devices_hashed: List[str] = []
+        self._trusted_payees_masked: List[str] = []
         self.peak_transaction_hours: List[int] = []
         self.total_transactions = 0
         self.last_updated = None
@@ -209,24 +274,31 @@ class UserBehaviorProfile:
         self.total_transactions = len(transactions)
         
         if security_logs:
-            locations = set()
-            devices = set()
+            locations_hashed = set()
+            devices_hashed = set()
             for log in security_logs[:20]:
                 if log.ip_address:
-                    locations.add(log.ip_address)
+                    _, hashed = PrivacyProtector.mask_ip_address(log.ip_address)
+                    locations_hashed.add(hashed)
                 if log.device_id:
-                    devices.add(log.device_id)
+                    devices_hashed.add(log.device_id)
             
-            self.common_locations = list(locations)[:5]
-            self.common_devices = list(devices)[:5]
+            self._common_locations_hashed = list(locations_hashed)[:5]
+            self._common_devices_hashed = list(devices_hashed)[:5]
         
-        payees = set()
+        payees_masked = set()
         for t in transactions[-30:]:
             if t.to_account_number:
-                payees.add(t.to_account_number)
-        self.trusted_payees = list(payees)[:20]
+                masked = self._mask_account(t.to_account_number)
+                payees_masked.add(masked)
+        self._trusted_payees_masked = list(payees_masked)[:20]
         
         self.last_updated = datetime.utcnow()
+    
+    def _mask_account(self, account: str) -> str:
+        if len(account) >= 10:
+            return f'{account[:4]}{"*" * (len(account) - 8)}{account[-4:]}'
+        return account
     
     def is_unusual_amount(self, amount: Decimal) -> Tuple[bool, float]:
         if self.avg_transaction_amount == 0:
@@ -244,19 +316,23 @@ class UserBehaviorProfile:
         return is_unusual, risk_contribution
     
     def is_new_location(self, ip_address: str) -> bool:
-        if not self.common_locations:
+        if not self._common_locations_hashed:
             return False
-        return ip_address not in self.common_locations
+        
+        _, hashed = PrivacyProtector.mask_ip_address(ip_address)
+        return hashed not in self._common_locations_hashed
     
     def is_new_device(self, device_id: str) -> bool:
-        if not self.common_devices:
+        if not self._common_devices_hashed:
             return False
-        return device_id not in self.common_devices
+        return device_id not in self._common_devices_hashed
     
     def is_new_payee(self, payee_account: str) -> bool:
-        if not self.trusted_payees:
+        if not self._trusted_payees_masked:
             return False
-        return payee_account not in self.trusted_payees
+        
+        masked = self._mask_account(payee_account)
+        return masked not in self._trusted_payees_masked
     
     def is_unusual_time(self, hour: int) -> bool:
         if not self.peak_transaction_hours:
@@ -264,14 +340,31 @@ class UserBehaviorProfile:
                 return True
             return False
         return hour not in self.peak_transaction_hours and (hour < 6 or hour >= 22)
+    
+    @property
+    def common_locations(self) -> List[str]:
+        return ['[HASHED]' for _ in self._common_locations_hashed]
+    
+    @property
+    def common_devices(self) -> List[str]:
+        return ['[HASHED]' for _ in self._common_devices_hashed]
+    
+    @property
+    def trusted_payees(self) -> List[str]:
+        return self._trusted_payees_masked
 
 
-class AdvancedRiskEngine:
+class EnhancedRiskEngine:
     _instance = None
+    _lock = None
     
     def __new__(cls, *args, **kwargs):
         if cls._instance is None:
-            cls._instance = super().__new__(cls)
+            import threading
+            cls._lock = threading.RLock()
+            with cls._lock:
+                if cls._instance is None:
+                    cls._instance = super().__new__(cls)
         return cls._instance
     
     def __init__(self):
@@ -279,91 +372,89 @@ class AdvancedRiskEngine:
             return
         
         self._initialized = True
-        self.risk_model = RiskModel()
-        self.anomaly_detector = AnomalyDetector()
+        
+        self.config_center = config_center
+        self.risk_model = RiskModel(self.config_center)
+        self.anomaly_detector = AnomalyDetector(self.config_center)
+        self.explanation_logger = ModelExplanationLogger(self.config_center)
+        
         self.user_profiles: Dict[int, UserBehaviorProfile] = {}
-        self._load_profiles_threshold = 100
+        self._profile_cache_ttl_seconds = 3600
+        
+        self._register_config_listeners()
+        self._enabled = self.config_center.get('RISK_ENGINE_ENABLED', True)
+    
+    def _register_config_listeners(self):
+        @self.config_center.add_listener('RISK_ENGINE_ENABLED')
+        def on_enabled_change(event: ConfigChangeEvent):
+            self._enabled = event.new_value
+            logger.info(f'Risk engine enabled: {event.new_value}')
+        
+        for key in ['RISK_MODEL_THRESHOLD', 'RISK_ANOMALY_CONTAMINATION']:
+            self.config_center.add_listener(key, self.risk_model.on_config_change)
+            self.config_center.add_listener(key, self.anomaly_detector.on_config_change)
     
     def _get_user_profile(self, user_id: int, force_refresh: bool = False) -> UserBehaviorProfile:
         if user_id in self.user_profiles and not force_refresh:
             profile = self.user_profiles[user_id]
             if profile.last_updated:
                 age = datetime.utcnow() - profile.last_updated
-                if age < timedelta(hours=1):
+                if age.total_seconds() < self._profile_cache_ttl_seconds:
                     return profile
         
         profile = UserBehaviorProfile(user_id)
         
-        transactions = Transaction.query.filter(
-            Transaction.from_account_id.in_(
-                db.session.query(Account.id).filter(Account.user_id == user_id)
-            ),
-            Transaction.transaction_status == 'completed'
-        ).order_by(Transaction.created_at.desc()).limit(100).all()
-        
-        security_logs = SecurityLog.query.filter_by(
-            user_id=user_id,
-            event_type='login'
-        ).order_by(SecurityLog.created_at.desc()).limit(20).all()
-        
-        profile.update_from_history(transactions, security_logs)
-        self.user_profiles[user_id] = profile
+        try:
+            transactions = Transaction.query.filter(
+                Transaction.from_account_id.in_(
+                    db.session.query(Account.id).filter(Account.user_id == user_id)
+                ),
+                Transaction.transaction_status == 'completed'
+            ).order_by(Transaction.created_at.desc()).limit(100).all()
+            
+            security_logs = SecurityLog.query.filter_by(
+                user_id=user_id,
+                event_type='login'
+            ).order_by(SecurityLog.created_at.desc()).limit(20).all()
+            
+            profile.update_from_history(transactions, security_logs)
+            self.user_profiles[user_id] = profile
+        except Exception as e:
+            logger.warning(f'Failed to load user profile for {user_id}: {e}')
         
         return profile
     
-    def extract_features(self, transaction_data: Dict[str, Any], user_profile: UserBehaviorProfile) -> List[float]:
-        features = [0.0] * 10
-        
-        features[0] = float(transaction_data.get('amount', 0))
-        
-        features[1] = float(transaction_data.get('frequency_last_hour', 0))
-        
-        is_new_payee = transaction_data.get('is_new_payee', False)
-        features[2] = 1.0 if is_new_payee else 0.0
-        
-        features[3] = float(transaction_data.get('hour', datetime.utcnow().hour))
-        
-        is_new_location = transaction_data.get('is_new_location', False)
-        features[4] = 1.0 if is_new_location else 0.0
-        
-        is_new_device = transaction_data.get('is_new_device', False)
-        features[5] = 1.0 if is_new_device else 0.0
-        
-        is_unusual_time = transaction_data.get('is_unusual_time', False)
-        features[6] = 1.0 if is_unusual_time else 0.0
-        
-        features[7] = float(transaction_data.get('days_since_last_transfer', 0))
-        
-        if user_profile.std_transaction_amount > 0 and user_profile.avg_transaction_amount > 0:
-            amount = Decimal(str(transaction_data.get('amount', 0)))
-            z_score = float((amount - user_profile.avg_transaction_amount) / user_profile.std_transaction_amount)
-            features[8] = abs(z_score)
-        else:
-            features[8] = 0.0
-        
-        is_cross_border = transaction_data.get('is_cross_border', False)
-        features[9] = 1.0 if is_cross_border else 0.0
-        
-        return features
+    @with_circuit_breaker('user_profile', FallbackStrategy.safe_default)
+    def _safe_get_user_profile(self, user_id: int) -> UserBehaviorProfile:
+        return self._get_user_profile(user_id)
     
-    def evaluate_transaction_risk(self, transaction_data: Dict[str, Any]) -> Dict[str, Any]:
-        if not current_app.config.get('RISK_ENGINE_ENABLED', True):
-            return {
-                'risk_score': 0,
-                'risk_level': 'low',
-                'risk_details': [],
-                'needs_verification': False,
-                'needs_approval': False,
-                'should_block': False
-            }
-        
-        user_id = transaction_data.get('user_id')
-        profile = self._get_user_profile(user_id) if user_id else UserBehaviorProfile(0)
+    @with_circuit_breaker('ml_model', FallbackStrategy.rule_based_fallback)
+    def _safe_model_predict(self, features: List[float]) -> Tuple[float, str]:
+        return self.risk_model.predict(features)
+    
+    @with_circuit_breaker('anomaly_detector', FallbackStrategy.safe_default)
+    def _safe_anomaly_detect(self, features: List[float]) -> Tuple[float, bool]:
+        return self.anomaly_detector.detect(features)
+    
+    def _preprocess_transaction_data(self, transaction_data: Dict[str, Any]) -> Dict[str, Any]:
+        sanitized = PrivacyProtector.protect_sensitive_data(
+            transaction_data, 
+            DataMaskingLevel.PARTIAL
+        )
+        return sanitized
+    
+    def _extract_enhanced_features(
+        self, 
+        transaction_data: Dict[str, Any], 
+        user_profile: UserBehaviorProfile
+    ) -> Tuple[Dict[str, Any], List[float], Dict[str, Any]]:
         
         hour = transaction_data.get('hour', datetime.utcnow().hour)
         ip_address = transaction_data.get('ip_address', '')
         user_agent = transaction_data.get('user_agent', '')
         device_id = transaction_data.get('device_id', '')
+        user_id = transaction_data.get('user_id')
+        
         if not device_id and user_agent:
             device_id = hashlib.sha256(user_agent.encode()).hexdigest()[:16]
         
@@ -371,33 +462,91 @@ class AdvancedRiskEngine:
         
         enhanced_data = {
             **transaction_data,
-            'is_new_location': profile.is_new_location(ip_address) if user_id else False,
-            'is_new_device': profile.is_new_device(device_id) if user_id else False,
-            'is_unusual_time': profile.is_unusual_time(hour) if user_id else (hour < 6 or hour >= 23),
-            'is_new_payee': profile.is_new_payee(payee_account) if user_id else self._check_new_payee(transaction_data),
+            'hour': hour,
+            'device_id': device_id,
+            'is_new_location': user_profile.is_new_location(ip_address) if user_id else False,
+            'is_new_device': user_profile.is_new_device(device_id) if user_id else False,
+            'is_unusual_time': user_profile.is_unusual_time(hour) if user_id else (hour < 6 or hour >= 23),
+            'is_new_payee': user_profile.is_new_payee(payee_account) if user_id else self._check_new_payee(transaction_data),
             'frequency_last_hour': self._get_transaction_frequency(transaction_data),
             'days_since_last_transfer': self._get_days_since_last_transfer(transaction_data),
             'is_cross_border': transaction_data.get('is_cross_border', False)
         }
         
-        features = self.extract_features(enhanced_data, profile)
+        weighted_features, processing_report = feature_engine.process_transaction_features(
+            enhanced_data,
+            user_profile
+        )
         
-        risk_score, risk_level = self.risk_model.predict(features)
-        anomaly_score, is_anomaly = self.anomaly_detector.detect(features)
+        return enhanced_data, weighted_features, processing_report
+    
+    @with_circuit_breaker('risk_engine', FallbackStrategy.rule_based_fallback)
+    def evaluate_transaction_risk(self, transaction_data: Dict[str, Any]) -> Dict[str, Any]:
+        if not self._enabled:
+            return {
+                'risk_score': 0,
+                'risk_level': 'low',
+                'risk_details': [],
+                'needs_verification': False,
+                'needs_approval': False,
+                'should_block': False,
+                'engine_disabled': True,
+                'evaluated_at': datetime.utcnow().isoformat()
+            }
+        
+        sanitized_data = self._preprocess_transaction_data(transaction_data)
+        
+        user_id = transaction_data.get('user_id')
+        profile = self._safe_get_user_profile(user_id) if user_id else UserBehaviorProfile(0)
+        
+        enhanced_data, weighted_features, processing_report = self._extract_enhanced_features(
+            sanitized_data, 
+            profile
+        )
+        
+        fallback_used = False
+        fallback_reason = ''
+        
+        try:
+            risk_score, risk_level = self._safe_model_predict(weighted_features)
+        except Exception as e:
+            logger.warning(f'Model predict failed, using rule-based fallback: {e}')
+            fallback_result = FallbackStrategy.rule_based_fallback(
+                'predict',
+                transaction_data=transaction_data
+            )
+            risk_score = fallback_result.get('risk_score', 0)
+            risk_level = fallback_result.get('risk_level', 'low')
+            fallback_used = True
+            fallback_reason = f'Model prediction failed: {str(e)}'
+        
+        try:
+            anomaly_score, is_anomaly = self._safe_anomaly_detect(weighted_features)
+        except Exception as e:
+            logger.warning(f'Anomaly detection failed: {e}')
+            anomaly_score = 0.0
+            is_anomaly = False
         
         if is_anomaly:
-            risk_score = min(risk_score + anomaly_score, 100)
-            if risk_score >= 70:
+            anomaly_score_add = self.config_center.get('RISK_ANOMALY_SCORE', 25)
+            risk_score = min(risk_score + anomaly_score_add, 100)
+            
+            block_threshold = self.config_center.get('RISK_BLOCK_THRESHOLD', 70)
+            approval_threshold = self.config_center.get('RISK_APPROVAL_THRESHOLD', 50)
+            verify_threshold = self.config_center.get('RISK_VERIFICATION_THRESHOLD', 30)
+            
+            if risk_score >= block_threshold:
                 risk_level = 'critical'
-            elif risk_score >= 50:
+            elif risk_score >= approval_threshold:
                 risk_level = 'high'
-            elif risk_score >= 30:
+            elif risk_score >= verify_threshold:
                 risk_level = 'medium'
         
         risk_details = self._generate_risk_details(enhanced_data, profile, is_anomaly)
         
-        block_threshold = current_app.config.get('RISK_BLOCK_THRESHOLD', 70)
-        verify_threshold = current_app.config.get('RISK_VERIFICATION_THRESHOLD', 30)
+        block_threshold = self.config_center.get('RISK_BLOCK_THRESHOLD', 70)
+        verify_threshold = self.config_center.get('RISK_VERIFICATION_THRESHOLD', 30)
+        approval_threshold = self.config_center.get('RISK_APPROVAL_THRESHOLD', 50)
         
         result = {
             'risk_score': int(risk_score),
@@ -408,12 +557,28 @@ class AdvancedRiskEngine:
             'model_version': self.risk_model.model_version,
             'model_name': self.risk_model.model_name,
             'needs_verification': risk_score >= verify_threshold,
-            'needs_approval': risk_score >= 50,
+            'needs_approval': risk_score >= approval_threshold,
             'should_block': risk_score >= block_threshold,
+            'fallback_used': fallback_used,
+            'fallback_reason': fallback_reason,
+            'feature_validation': processing_report.get('validation', {}),
             'evaluated_at': datetime.utcnow().isoformat()
         }
         
-        self._log_risk_event(transaction_data, result)
+        try:
+            explanation = self.explanation_logger.create_explanation(
+                transaction_data=transaction_data,
+                risk_result=result,
+                features=weighted_features,
+                feature_processing_report=processing_report,
+                fallback_used=fallback_used,
+                fallback_reason=fallback_reason
+            )
+            result['explanation_id'] = explanation.explanation_id
+        except Exception as e:
+            logger.error(f'Failed to create explanation: {e}')
+        
+        self._log_risk_event(transaction_data, result, explanation if 'explanation' in dir() else None)
         
         return result
     
@@ -424,43 +589,54 @@ class AdvancedRiskEngine:
         if not from_account_id or not to_account_number:
             return False
         
-        history = Transaction.query.filter(
-            Transaction.from_account_id == from_account_id,
-            Transaction.to_account_number == to_account_number,
-            Transaction.transaction_status == 'completed'
-        ).first()
-        
-        return history is None
+        try:
+            history = Transaction.query.filter(
+                Transaction.from_account_id == from_account_id,
+                Transaction.to_account_number == to_account_number,
+                Transaction.transaction_status == 'completed'
+            ).first()
+            return history is None
+        except Exception as e:
+            logger.warning(f'Failed to check new payee: {e}')
+            return False
     
     def _get_transaction_frequency(self, transaction_data: Dict[str, Any]) -> int:
         from_account_id = transaction_data.get('from_account_id')
         if not from_account_id:
             return 0
         
-        one_hour_ago = datetime.utcnow() - timedelta(hours=1)
-        
-        return Transaction.query.filter(
-            Transaction.from_account_id == from_account_id,
-            Transaction.created_at >= one_hour_ago,
-            Transaction.transaction_status.in_(['pending', 'completed', 'processing'])
-        ).count()
+        try:
+            one_hour_ago = datetime.utcnow() - timedelta(hours=1)
+            
+            return Transaction.query.filter(
+                Transaction.from_account_id == from_account_id,
+                Transaction.created_at >= one_hour_ago,
+                Transaction.transaction_status.in_(['pending', 'completed', 'processing'])
+            ).count()
+        except Exception as e:
+            logger.warning(f'Failed to get transaction frequency: {e}')
+            return 0
     
     def _get_days_since_last_transfer(self, transaction_data: Dict[str, Any]) -> float:
         from_account_id = transaction_data.get('from_account_id')
         if not from_account_id:
             return 0
         
-        last_transfer = Transaction.query.filter(
-            Transaction.from_account_id == from_account_id,
-            Transaction.to_account_number == transaction_data.get('to_account_number'),
-            Transaction.transaction_status == 'completed'
-        ).order_by(Transaction.created_at.desc()).first()
-        
-        if not last_transfer:
-            return 999
-        
-        days = (datetime.utcnow() - last_transfer.created_at).total_seconds() / 86400
-        return round(days, 2)
+        try:
+            last_transfer = Transaction.query.filter(
+                Transaction.from_account_id == from_account_id,
+                Transaction.to_account_number == transaction_data.get('to_account_number'),
+                Transaction.transaction_status == 'completed'
+            ).order_by(Transaction.created_at.desc()).first()
+            
+            if not last_transfer:
+                return 999
+            
+            days = (datetime.utcnow() - last_transfer.created_at).total_seconds() / 86400
+            return round(days, 2)
+        except Exception as e:
+            logger.warning(f'Failed to get days since last transfer: {e}')
+            return 0
     
     def _generate_risk_details(
         self, 
@@ -471,94 +647,122 @@ class AdvancedRiskEngine:
         details = []
         
         amount = Decimal(str(transaction_data.get('amount', 0)))
-        high_amount_threshold = current_app.config.get('RISK_HIGH_AMOUNT_THRESHOLD', Decimal('50000'))
-        critical_amount_threshold = current_app.config.get('RISK_CRITICAL_AMOUNT_THRESHOLD', Decimal('200000'))
+        high_amount_threshold = self.config_center.get('RISK_HIGH_AMOUNT_THRESHOLD', Decimal('50000'))
+        critical_amount_threshold = self.config_center.get('RISK_CRITICAL_AMOUNT_THRESHOLD', Decimal('200000'))
+        critical_amount_score = self.config_center.get('RISK_AMOUNT_SCORE_CRITICAL', 35)
+        high_amount_score = self.config_center.get('RISK_AMOUNT_SCORE_HIGH', 20)
         
         if amount > critical_amount_threshold:
             details.append({
                 'type': 'critical_amount',
                 'severity': 'critical',
                 'message': f'极高金额转账: {amount}元',
-                'score': 35
+                'score': critical_amount_score,
+                'threshold_used': str(critical_amount_threshold)
             })
         elif amount > high_amount_threshold:
             details.append({
                 'type': 'high_amount',
                 'severity': 'high',
                 'message': f'大额转账: {amount}元',
-                'score': 20
+                'score': high_amount_score,
+                'threshold_used': str(high_amount_threshold)
             })
         
+        new_location_score = self.config_center.get('RISK_NEW_LOCATION_SCORE', 25)
         if transaction_data.get('is_new_location'):
+            masked_ip, _ = PrivacyProtector.mask_ip_address(transaction_data.get('ip_address', ''))
             details.append({
                 'type': 'new_location',
                 'severity': 'high',
-                'message': f'新IP地址登录: {transaction_data.get("ip_address")}',
-                'score': 25
+                'message': f'新IP地址登录: {masked_ip}',
+                'score': new_location_score
             })
         
+        new_device_score = self.config_center.get('RISK_NEW_DEVICE_SCORE', 15)
         if transaction_data.get('is_new_device'):
             details.append({
                 'type': 'new_device',
                 'severity': 'medium',
                 'message': '新设备访问',
-                'score': 15
+                'score': new_device_score
             })
         
+        unusual_time_score = self.config_center.get('RISK_UNUSUAL_TIME_SCORE', 15)
         if transaction_data.get('is_unusual_time'):
             hour = transaction_data.get('hour', datetime.utcnow().hour)
             details.append({
                 'type': 'unusual_time',
                 'severity': 'medium',
                 'message': f'非常规交易时间: {hour}点',
-                'score': 15
+                'score': unusual_time_score
             })
         
+        new_payee_score = self.config_center.get('RISK_NEW_PAYEE_SCORE', 15)
         if transaction_data.get('is_new_payee'):
+            masked_account = PrivacyProtector._mask_account(
+                PrivacyProtector, transaction_data.get('to_account_number', '')
+            )
             details.append({
                 'type': 'new_payee',
                 'severity': 'medium',
-                'message': f'首次转账给新收款人: {transaction_data.get("to_account_number")}',
-                'score': 15
+                'message': f'首次转账给新收款人: {masked_account}',
+                'score': new_payee_score
             })
         
+        high_freq_threshold = self.config_center.get('RISK_HIGH_FREQUENCY_THRESHOLD', 10)
+        moderate_freq_threshold = self.config_center.get('RISK_MODERATE_FREQUENCY_THRESHOLD', 5)
+        high_freq_score = self.config_center.get('RISK_HIGH_FREQUENCY_SCORE', 25)
+        moderate_freq_score = self.config_center.get('RISK_MODERATE_FREQUENCY_SCORE', 15)
+        
         frequency = transaction_data.get('frequency_last_hour', 0)
-        if frequency >= 10:
+        if frequency >= high_freq_threshold:
             details.append({
                 'type': 'high_frequency',
                 'severity': 'high',
                 'message': f'高频交易: 1小时内{frequency}笔',
-                'score': 25
+                'score': high_freq_score,
+                'threshold_used': high_freq_threshold
             })
-        elif frequency >= 5:
+        elif frequency >= moderate_freq_threshold:
             details.append({
                 'type': 'moderate_frequency',
                 'severity': 'medium',
                 'message': f'较为频繁交易: 1小时内{frequency}笔',
-                'score': 15
+                'score': moderate_freq_score,
+                'threshold_used': moderate_freq_threshold
             })
         
+        cross_border_score = self.config_center.get('RISK_CROSS_BORDER_SCORE', 30)
         if transaction_data.get('is_cross_border'):
             details.append({
                 'type': 'cross_border',
                 'severity': 'high',
                 'message': '跨境交易',
-                'score': 30
+                'score': cross_border_score
             })
         
+        anomaly_score_add = self.config_center.get('RISK_ANOMALY_SCORE', 25)
         if is_anomaly:
             details.append({
                 'type': 'anomaly',
                 'severity': 'high',
                 'message': '检测到异常行为模式',
-                'score': 25
+                'score': anomaly_score_add
             })
         
         return details
     
-    def _log_risk_event(self, transaction_data: Dict[str, Any], result: Dict[str, Any]) -> None:
+    def _log_risk_event(
+        self, 
+        transaction_data: Dict[str, Any], 
+        result: Dict[str, Any],
+        explanation: Optional[ModelExplanation] = None
+    ) -> None:
         try:
             if result['risk_score'] >= 30:
+                _, ip_hash = PrivacyProtector.mask_ip_address(transaction_data.get('ip_address', ''))
+                
                 event = RiskEvent(
                     risk_event_id=RiskEvent.generate_risk_event_id(),
                     user_id=transaction_data.get('user_id'),
@@ -568,12 +772,17 @@ class AdvancedRiskEngine:
                     severity=result['risk_level'],
                     risk_score=result['risk_score'],
                     status=RiskEvent.STATUS_PENDING,
-                    detection_method='ml_model' if HAS_SKLEARN else 'rule_based',
+                    detection_method='ml_model' if HAS_SKLEARN and not result.get('fallback_used') else 'rule_based',
                     model_name=result.get('model_name'),
                     model_version=result.get('model_version'),
                     anomaly_score=result.get('anomaly_score'),
-                    event_details=json.dumps(result['risk_details'], ensure_ascii=False, default=str),
-                    ip_address=transaction_data.get('ip_address'),
+                    event_details=json.dumps({
+                        'risk_details': result['risk_details'],
+                        'fallback_used': result.get('fallback_used'),
+                        'explanation_id': result.get('explanation_id'),
+                        'feature_validation': result.get('feature_validation', {})
+                    }, ensure_ascii=False, default=str),
+                    ip_address=ip_hash if ip_hash else None,
                     amount=transaction_data.get('amount'),
                     trace_id=transaction_data.get('trace_id')
                 )
@@ -588,8 +797,11 @@ class AdvancedRiskEngine:
                     )
                     
         except Exception as e:
-            current_app.logger.error(f'Failed to log risk event: {str(e)}')
-            db.session.rollback()
+            logger.error(f'Failed to log risk event: {str(e)}')
+            try:
+                db.session.rollback()
+            except:
+                pass
     
     def _determine_event_type(self, result: Dict[str, Any]) -> str:
         details = result.get('risk_details', [])
@@ -628,7 +840,7 @@ class AdvancedRiskEngine:
         
         db.session.commit()
         
-        current_app.logger.info(
+        logger.info(
             f'Risk event {event_id} reviewed by {reviewer}: action={action}'
         )
         
@@ -643,7 +855,7 @@ class AdvancedRiskEngine:
         return query.order_by(RiskEvent.created_at.desc()).limit(limit).all()
     
     def get_user_risk_summary(self, user_id: int) -> Dict[str, Any]:
-        profile = self._get_user_profile(user_id)
+        profile = self._safe_get_user_profile(user_id)
         
         recent_events = RiskEvent.query.filter_by(
             user_id=user_id
@@ -663,6 +875,7 @@ class AdvancedRiskEngine:
                 'common_locations_count': len(profile.common_locations)
             },
             'pending_risk_events': pending_count,
+            'engine_enabled': self._enabled,
             'recent_events': [
                 {
                     'event_id': e.risk_event_id,
@@ -675,6 +888,29 @@ class AdvancedRiskEngine:
                 for e in recent_events
             ]
         }
+    
+    def get_circuit_status(self) -> Dict[str, Any]:
+        return circuit_manager.get_all_status()
+    
+    def get_config_status(self) -> Dict[str, Any]:
+        return self.config_center.get_status()
+    
+    def get_contribution_summary(
+        self, 
+        start_time: Optional[datetime] = None,
+        end_time: Optional[datetime] = None
+    ) -> Dict[str, Any]:
+        return self.explanation_logger.get_contribution_summary(start_time, end_time)
+    
+    def get_recent_explanations(
+        self,
+        user_id: Optional[int] = None,
+        limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        return self.explanation_logger.get_recent_explanations(
+            user_id=user_id,
+            limit=limit
+        )
 
 
-advanced_risk_engine = AdvancedRiskEngine()
+enhanced_risk_engine = EnhancedRiskEngine()
