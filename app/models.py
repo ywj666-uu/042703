@@ -1034,3 +1034,202 @@ class CrossBorderTransaction(db.Model):
     def __repr__(self):
         return f'<CrossBorderTransaction {self.cbt_id}>'
 
+
+class RiskExplanationRecord(db.Model):
+    __tablename__ = 'risk_explanation_records'
+    
+    id = db.Column(db.BigInteger, primary_key=True)
+    record_id = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    record_type = db.Column(db.String(50), nullable=False, index=True)
+    
+    trace_id = db.Column(db.String(64), nullable=True, index=True)
+    transaction_id = db.Column(db.String(64), nullable=True, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True, index=True)
+    
+    payload = db.Column(db.Text, nullable=False)
+    hash_signature = db.Column(db.String(128), nullable=False)
+    
+    kafka_offset = db.Column(db.BigInteger, nullable=True)
+    kafka_partition = db.Column(db.Integer, nullable=True)
+    
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    indexed_at = db.Column(db.DateTime, nullable=True)
+    
+    __table_args__ = (
+        db.Index('idx_rer_record_type', 'record_type'),
+        db.Index('idx_rer_user_created', 'user_id', 'created_at'),
+        db.Index('idx_rer_trace', 'trace_id'),
+        db.Index('idx_rer_transaction', 'transaction_id'),
+    )
+    
+    @staticmethod
+    def generate_record_id() -> str:
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S%f')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+        return f'RE{timestamp}{random_suffix}'
+    
+    def verify_signature(self) -> bool:
+        import hashlib
+        import json
+        hash_input = json.dumps(
+            json.loads(self.payload) if isinstance(self.payload, str) else self.payload,
+            sort_keys=True,
+            default=str
+        ) + self.record_id
+        computed_hash = hashlib.sha256(hash_input.encode()).hexdigest()
+        return computed_hash == self.hash_signature
+    
+    def __repr__(self):
+        return f'<RiskExplanationRecord {self.record_id}>'
+
+
+class ShadowComparisonRecord(db.Model):
+    __tablename__ = 'shadow_comparison_records'
+    
+    id = db.Column(db.BigInteger, primary_key=True)
+    comparison_id = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    trace_id = db.Column(db.String(64), nullable=False, index=True)
+    transaction_id = db.Column(db.String(64), nullable=True, index=True)
+    
+    shadow_risk_score = db.Column(db.Numeric(10, 2), nullable=False)
+    shadow_risk_level = db.Column(db.String(20), nullable=False)
+    shadow_decision = db.Column(db.String(20), nullable=False)
+    shadow_model = db.Column(db.String(100), nullable=True)
+    shadow_fallback = db.Column(db.Boolean, default=False)
+    
+    actual_risk_score = db.Column(db.Numeric(10, 2), nullable=False)
+    actual_risk_level = db.Column(db.String(20), nullable=False)
+    actual_decision = db.Column(db.String(20), nullable=False)
+    actual_model = db.Column(db.String(100), nullable=True)
+    actual_fallback = db.Column(db.Boolean, default=False)
+    
+    has_deviation = db.Column(db.Boolean, default=False, index=True)
+    deviation_types = db.Column(db.JSON, nullable=True)
+    deviation_severity = db.Column(db.String(20), nullable=True, index=True)
+    deviation_details = db.Column(db.JSON, nullable=True)
+    
+    score_delta = db.Column(db.Numeric(10, 2), nullable=True)
+    level_mismatch = db.Column(db.Boolean, default=False)
+    decision_mismatch = db.Column(db.Boolean, default=False)
+    fallback_mismatch = db.Column(db.Boolean, default=False)
+    
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    
+    __table_args__ = (
+        db.Index('idx_scr_trace', 'trace_id'),
+        db.Index('idx_scr_deviation', 'has_deviation', 'deviation_severity'),
+        db.Index('idx_scr_created', 'created_at'),
+        db.Index('idx_scr_transaction', 'transaction_id'),
+    )
+    
+    @staticmethod
+    def generate_comparison_id() -> str:
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S%f')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.digits, k=6))
+        return f'CP{timestamp}{random_suffix}'
+    
+    def get_deviation_summary(self) -> Dict[str, Any]:
+        return {
+            'comparison_id': self.comparison_id,
+            'trace_id': self.trace_id,
+            'has_deviation': self.has_deviation,
+            'severity': self.deviation_severity,
+            'shadow': {
+                'score': float(self.shadow_risk_score) if self.shadow_risk_score else None,
+                'level': self.shadow_risk_level,
+                'decision': self.shadow_decision
+            },
+            'actual': {
+                'score': float(self.actual_risk_score) if self.actual_risk_score else None,
+                'level': self.actual_risk_level,
+                'decision': self.actual_decision
+            },
+            'score_delta': float(self.score_delta) if self.score_delta else None,
+            'created_at': self.created_at.isoformat()
+        }
+    
+    def __repr__(self):
+        return f'<ShadowComparisonRecord {self.comparison_id}>'
+
+
+class DeviationAlertRecord(db.Model):
+    __tablename__ = 'deviation_alert_records'
+    
+    id = db.Column(db.BigInteger, primary_key=True)
+    alert_id = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    comparison_id = db.Column(db.String(64), nullable=True, index=True)
+    trace_id = db.Column(db.String(64), nullable=False, index=True)
+    transaction_id = db.Column(db.String(64), nullable=True, index=True)
+    
+    deviation_type = db.Column(db.String(50), nullable=False, index=True)
+    severity = db.Column(db.String(20), nullable=False, index=True)
+    
+    title = db.Column(db.String(200), nullable=False)
+    description = db.Column(db.Text, nullable=True)
+    
+    shadow_value = db.Column(db.JSON, nullable=True)
+    actual_value = db.Column(db.JSON, nullable=True)
+    threshold_used = db.Column(db.JSON, nullable=True)
+    
+    acknowledged = db.Column(db.Boolean, default=False, index=True)
+    acknowledged_by = db.Column(db.String(100), nullable=True)
+    acknowledged_at = db.Column(db.DateTime, nullable=True)
+    acknowledge_notes = db.Column(db.Text, nullable=True)
+    
+    auto_acknowledged = db.Column(db.Boolean, default=False)
+    
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    
+    __table_args__ = (
+        db.Index('idx_dar_trace', 'trace_id'),
+        db.Index('idx_dar_severity_ack', 'severity', 'acknowledged'),
+        db.Index('idx_dar_created', 'created_at'),
+        db.Index('idx_dar_type', 'deviation_type'),
+        db.Index('idx_dar_comparison', 'comparison_id'),
+    )
+    
+    @staticmethod
+    def generate_alert_id() -> str:
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S%f')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.digits, k=6))
+        return f'AL{timestamp}{random_suffix}'
+    
+    def acknowledge(self, user: str, notes: str = '') -> bool:
+        if self.acknowledged:
+            return False
+        
+        self.acknowledged = True
+        self.acknowledged_by = user
+        self.acknowledged_at = datetime.utcnow()
+        self.acknowledge_notes = notes
+        return True
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'alert_id': self.alert_id,
+            'comparison_id': self.comparison_id,
+            'trace_id': self.trace_id,
+            'transaction_id': self.transaction_id,
+            'deviation_type': self.deviation_type,
+            'severity': self.severity,
+            'title': self.title,
+            'description': self.description,
+            'shadow_value': self.shadow_value,
+            'actual_value': self.actual_value,
+            'threshold_used': self.threshold_used,
+            'acknowledged': self.acknowledged,
+            'acknowledged_by': self.acknowledged_by,
+            'acknowledged_at': self.acknowledged_at.isoformat() if self.acknowledged_at else None,
+            'auto_acknowledged': self.auto_acknowledged,
+            'created_at': self.created_at.isoformat()
+        }
+    
+    def __repr__(self):
+        return f'<DeviationAlertRecord {self.alert_id}>'
+

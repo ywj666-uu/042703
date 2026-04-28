@@ -54,6 +54,17 @@ from app.services.model_explanation_service import (
     ModelExplanation,
     FEATURE_METADATA
 )
+from app.services.shadow_mode_service import (
+    shadow_mode_service,
+    IndependentRuleEngine,
+    ShadowModeStatus,
+    ShadowTrafficRecord
+)
+from app.services.dual_write_service import (
+    dual_write_service,
+    WriteStatus,
+    DualWriteResult
+)
 
 logger = logging.getLogger(__name__)
 
@@ -378,11 +389,19 @@ class EnhancedRiskEngine:
         self.anomaly_detector = AnomalyDetector(self.config_center)
         self.explanation_logger = ModelExplanationLogger(self.config_center)
         
+        self.shadow_service = shadow_mode_service
+        self.dual_write_service = dual_write_service
+        
+        self.shadow_enabled = self.config_center.get('SHADOW_MODE_ENABLED', False)
+        self.shadow_mode = self.config_center.get('SHADOW_MODE_STATUS', ShadowModeStatus.PASSIVE.value)
+        
         self.user_profiles: Dict[int, UserBehaviorProfile] = {}
         self._profile_cache_ttl_seconds = 3600
         
         self._register_config_listeners()
         self._enabled = self.config_center.get('RISK_ENGINE_ENABLED', True)
+        
+        self._initialize_shadow_mode_callbacks()
     
     def _register_config_listeners(self):
         @self.config_center.add_listener('RISK_ENGINE_ENABLED')
@@ -393,6 +412,139 @@ class EnhancedRiskEngine:
         for key in ['RISK_MODEL_THRESHOLD', 'RISK_ANOMALY_CONTAMINATION']:
             self.config_center.add_listener(key, self.risk_model.on_config_change)
             self.config_center.add_listener(key, self.anomaly_detector.on_config_change)
+        
+        @self.config_center.add_listener('SHADOW_MODE_ENABLED')
+        def on_shadow_enabled_change(event: ConfigChangeEvent):
+            self.shadow_enabled = event.new_value
+            logger.info(f'Shadow mode enabled: {event.new_value}')
+        
+        @self.config_center.add_listener('SHADOW_MODE_STATUS')
+        def on_shadow_mode_change(event: ConfigChangeEvent):
+            self.shadow_mode = event.new_value
+            if self.shadow_service:
+                try:
+                    mode_enum = ShadowModeStatus(event.new_value)
+                    self.shadow_service.enable(mode_enum)
+                    logger.info(f'Shadow mode status changed: {event.new_value}')
+                except ValueError:
+                    logger.warning(f'Invalid shadow mode status: {event.new_value}')
+    
+    def _initialize_shadow_mode_callbacks(self):
+        if not self.shadow_service:
+            return
+        
+        def on_deviation(comparison):
+            try:
+                self._persist_comparison_result(comparison)
+                logger.warning(
+                    f'Deviation detected in shadow mode comparison: {comparison.comparison_id}, '
+                    f'types: {comparison.deviation_types}, severity: {comparison.deviation_severity.value}'
+                )
+            except Exception as e:
+                logger.error(f'Error processing deviation callback: {e}')
+        
+        def on_alert(alert):
+            try:
+                self._persist_deviation_alert(alert)
+                logger.critical(
+                    f'Deviation alert triggered: {alert.alert_id}, '
+                    f'severity: {alert.severity.value}, title: {alert.title}'
+                )
+            except Exception as e:
+                logger.error(f'Error processing alert callback: {e}')
+        
+        self.shadow_service.add_deviation_callback(on_deviation)
+        self.shadow_service.add_alert_callback(on_alert)
+        
+        logger.info('Shadow mode callbacks initialized')
+    
+    def _persist_comparison_result(self, comparison):
+        try:
+            from app import db
+            from app.models import ShadowComparisonRecord
+            
+            record = ShadowComparisonRecord(
+                comparison_id=comparison.comparison_id,
+                trace_id=comparison.trace_id,
+                transaction_id=comparison.transaction_id,
+                shadow_risk_score=comparison.shadow_risk_score,
+                shadow_risk_level=comparison.shadow_risk_level,
+                shadow_decision=comparison.shadow_decision_outcome,
+                shadow_model=comparison.shadow_model_name,
+                shadow_fallback=comparison.shadow_fallback_used,
+                actual_risk_score=comparison.actual_risk_score,
+                actual_risk_level=comparison.actual_risk_level,
+                actual_decision=comparison.actual_decision_outcome,
+                actual_model=comparison.actual_model_name,
+                actual_fallback=comparison.actual_fallback_used,
+                has_deviation=comparison.has_deviation,
+                deviation_types=comparison.deviation_types,
+                deviation_severity=comparison.deviation_severity.value if comparison.deviation_severity else None,
+                deviation_details=comparison.deviation_details,
+                score_delta=abs(comparison.shadow_risk_score - comparison.actual_risk_score),
+                level_mismatch=comparison.shadow_risk_level != comparison.actual_risk_level,
+                decision_mismatch=comparison.shadow_decision_outcome != comparison.actual_decision_outcome,
+                fallback_mismatch=comparison.shadow_fallback_used != comparison.actual_fallback_used
+            )
+            
+            db.session.add(record)
+            db.session.commit()
+            
+            if self.dual_write_service:
+                try:
+                    self.dual_write_service.write_comparison_result(comparison, sync=True)
+                except Exception as e:
+                    logger.warning(f'Failed to write comparison to Kafka: {e}')
+            
+            logger.debug(f'Comparison result persisted: {comparison.comparison_id}')
+            
+        except Exception as e:
+            logger.error(f'Failed to persist comparison result: {e}')
+            try:
+                db.session.rollback()
+            except:
+                pass
+    
+    def _persist_deviation_alert(self, alert):
+        try:
+            from app import db
+            from app.models import DeviationAlertRecord
+            
+            record = DeviationAlertRecord(
+                alert_id=alert.alert_id,
+                comparison_id=alert.comparison_id,
+                trace_id=alert.trace_id,
+                transaction_id=alert.transaction_id,
+                deviation_type=alert.deviation_type.value if hasattr(alert.deviation_type, 'value') else str(alert.deviation_type),
+                severity=alert.severity.value if hasattr(alert.severity, 'value') else str(alert.severity),
+                title=alert.title,
+                description=alert.description,
+                shadow_value=alert.shadow_value,
+                actual_value=alert.actual_value,
+                threshold_used=alert.threshold_used,
+                acknowledged=alert.acknowledged,
+                acknowledged_by=alert.acknowledged_by,
+                acknowledged_at=alert.acknowledged_at,
+                auto_acknowledged=alert.auto_acknowledged
+            )
+            
+            db.session.add(record)
+            db.session.commit()
+            
+            if self.dual_write_service:
+                try:
+                    self.dual_write_service.write_deviation_alert(alert, sync=True)
+                except Exception as e:
+                    logger.warning(f'Failed to write alert to Kafka: {e}')
+            
+            logger.error(f'Deviation alert persisted: {alert.alert_id}')
+            
+        except Exception as e:
+            logger.error(f'Failed to persist deviation alert: {e}')
+            try:
+                db.session.rollback()
+            except:
+                pass
     
     def _get_user_profile(self, user_id: int, force_refresh: bool = False) -> UserBehaviorProfile:
         if user_id in self.user_profiles and not force_refresh:
@@ -494,6 +646,19 @@ class EnhancedRiskEngine:
                 'evaluated_at': datetime.utcnow().isoformat()
             }
         
+        trace_id = transaction_data.get('trace_id', self._generate_trace_id())
+        transaction_data['trace_id'] = trace_id
+        
+        shadow_result = None
+        if self.shadow_enabled and self.shadow_service:
+            try:
+                shadow_result = self._evaluate_shadow_mode(
+                    transaction_data, 
+                    trace_id
+                )
+            except Exception as e:
+                logger.error(f'Shadow mode evaluation failed: {e}')
+        
         sanitized_data = self._preprocess_transaction_data(transaction_data)
         
         user_id = transaction_data.get('user_id')
@@ -503,6 +668,17 @@ class EnhancedRiskEngine:
             sanitized_data, 
             profile
         )
+        
+        if self.shadow_enabled and self.shadow_service:
+            try:
+                self.shadow_service.submit_shadow_traffic(
+                    transaction_data=transaction_data,
+                    features=weighted_features,
+                    trace_id=trace_id,
+                    transaction_id=transaction_data.get('transaction_id')
+                )
+            except Exception as e:
+                logger.warning(f'Failed to submit shadow traffic: {e}')
         
         fallback_used = False
         fallback_reason = ''
@@ -548,9 +724,17 @@ class EnhancedRiskEngine:
         verify_threshold = self.config_center.get('RISK_VERIFICATION_THRESHOLD', 30)
         approval_threshold = self.config_center.get('RISK_APPROVAL_THRESHOLD', 50)
         
+        decision_outcome = self._determine_decision_outcome(
+            risk_score, 
+            block_threshold, 
+            approval_threshold, 
+            verify_threshold
+        )
+        
         result = {
             'risk_score': int(risk_score),
             'risk_level': risk_level,
+            'decision_outcome': decision_outcome,
             'risk_details': risk_details,
             'anomaly_score': anomaly_score,
             'is_anomaly': is_anomaly,
@@ -562,7 +746,8 @@ class EnhancedRiskEngine:
             'fallback_used': fallback_used,
             'fallback_reason': fallback_reason,
             'feature_validation': processing_report.get('validation', {}),
-            'evaluated_at': datetime.utcnow().isoformat()
+            'evaluated_at': datetime.utcnow().isoformat(),
+            'trace_id': trace_id
         }
         
         try:
@@ -578,9 +763,201 @@ class EnhancedRiskEngine:
         except Exception as e:
             logger.error(f'Failed to create explanation: {e}')
         
+        if shadow_result and self.shadow_service:
+            try:
+                actual_result_for_comparison = {
+                    **result,
+                    'decision_outcome': decision_outcome
+                }
+                
+                comparison = self.shadow_service.compare_results(
+                    trace_id=trace_id,
+                    shadow_result=shadow_result,
+                    actual_result=actual_result_for_comparison,
+                    transaction_data=transaction_data
+                )
+                
+                result['comparison'] = {
+                    'comparison_id': comparison.comparison_id,
+                    'has_deviation': comparison.has_deviation,
+                    'deviation_types': comparison.deviation_types,
+                    'deviation_severity': comparison.deviation_severity.value if comparison.deviation_severity else None
+                }
+                
+            except Exception as e:
+                logger.error(f'Failed to compare shadow results: {e}')
+        
         self._log_risk_event(transaction_data, result, explanation if 'explanation' in dir() else None)
         
         return result
+    
+    def _generate_trace_id(self) -> str:
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S%f')
+        import random
+        import string
+        random_suffix = ''.join(random.choices(string.ascii_uppercase + string.digits, k=8))
+        return f'TR{timestamp}{random_suffix}'
+    
+    def _determine_decision_outcome(
+        self,
+        risk_score: float,
+        block_threshold: float,
+        approval_threshold: float,
+        verify_threshold: float
+    ) -> str:
+        if risk_score >= block_threshold:
+            return 'block'
+        elif risk_score >= approval_threshold:
+            return 'approval'
+        elif risk_score >= verify_threshold:
+            return 'verify'
+        else:
+            return 'allow'
+    
+    def _evaluate_shadow_mode(
+        self,
+        transaction_data: Dict[str, Any],
+        trace_id: str
+    ) -> Dict[str, Any]:
+        if not self.shadow_service:
+            return None
+        
+        try:
+            user_id = transaction_data.get('user_id')
+            profile = self._safe_get_user_profile(user_id) if user_id else UserBehaviorProfile(0)
+            
+            sanitized_data = self._preprocess_transaction_data(transaction_data)
+            enhanced_data, weighted_features, processing_report = self._extract_enhanced_features(
+                sanitized_data, 
+                profile
+            )
+            
+            shadow_result = self.shadow_service.evaluate_independent(
+                transaction_data=enhanced_data,
+                features=weighted_features
+            )
+            
+            return shadow_result
+            
+        except Exception as e:
+            logger.error(f'Shadow mode evaluation error: {e}')
+            return None
+    
+    def get_shadow_mode_status(self) -> Dict[str, Any]:
+        if not self.shadow_service:
+            return {
+                'enabled': False,
+                'mode': 'disabled',
+                'stats': {}
+            }
+        
+        return {
+            'enabled': self.shadow_enabled,
+            'mode': self.shadow_mode,
+            'stats': self.shadow_service.get_stats()
+        }
+    
+    def enable_shadow_mode(self, mode: str = 'active') -> bool:
+        if not self.shadow_service:
+            return False
+        
+        try:
+            mode_enum = ShadowModeStatus(mode)
+            self.shadow_service.enable(mode_enum)
+            self.shadow_enabled = True
+            self.shadow_mode = mode
+            
+            logger.info(f'Shadow mode enabled with mode: {mode}')
+            return True
+            
+        except ValueError as e:
+            logger.error(f'Invalid shadow mode: {mode}')
+            return False
+    
+    def disable_shadow_mode(self) -> bool:
+        if not self.shadow_service:
+            return False
+        
+        self.shadow_service.disable()
+        self.shadow_enabled = False
+        self.shadow_mode = ShadowModeStatus.DISABLED.value
+        
+        logger.info('Shadow mode disabled')
+        return True
+    
+    def get_dual_write_status(self) -> Dict[str, Any]:
+        if not self.dual_write_service:
+            return {
+                'enabled': False,
+                'stats': {}
+            }
+        
+        return self.dual_write_service.get_stats()
+    
+    def process_failed_writes(self) -> int:
+        if not self.dual_write_service:
+            return 0
+        
+        return self.dual_write_service.process_retries()
+    
+    def get_recent_comparisons(
+        self,
+        only_deviations: bool = False,
+        limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        if not self.shadow_service:
+            return []
+        
+        return self.shadow_service.get_recent_comparisons(
+            limit=limit,
+            only_deviations=only_deviations
+        )
+    
+    def get_pending_alerts(
+        self,
+        limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        if not self.shadow_service:
+            return []
+        
+        return self.shadow_service.get_pending_alerts(
+            acknowledged=False,
+            limit=limit
+        )
+    
+    def acknowledge_alert(
+        self,
+        alert_id: str,
+        acknowledged_by: str,
+        notes: str = ''
+    ) -> bool:
+        if not self.shadow_service:
+            return False
+        
+        try:
+            from app import db
+            from app.models import DeviationAlertRecord
+            
+            success = self.shadow_service.acknowledge_alert(alert_id, acknowledged_by)
+            
+            if success:
+                try:
+                    record = DeviationAlertRecord.query.filter_by(alert_id=alert_id).first()
+                    if record:
+                        record.acknowledged = True
+                        record.acknowledged_by = acknowledged_by
+                        record.acknowledged_at = datetime.utcnow()
+                        if notes:
+                            record.acknowledge_notes = notes
+                        db.session.commit()
+                except Exception as e:
+                    logger.warning(f'Failed to update alert in database: {e}')
+            
+            return success
+            
+        except Exception as e:
+            logger.error(f'Failed to acknowledge alert: {e}')
+            return False
     
     def _check_new_payee(self, transaction_data: Dict[str, Any]) -> bool:
         from_account_id = transaction_data.get('from_account_id')

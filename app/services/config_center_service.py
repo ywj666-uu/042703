@@ -342,6 +342,177 @@ RISK_THRESHOLD_DEFAULTS: List[ThresholdConfig] = [
         max_value=0.95,
         is_dynamic=True
     ),
+    ThresholdConfig(
+        key='SHADOW_MODE_ENABLED',
+        value=False,
+        value_type='boolean',
+        description='Enable shadow mode for parallel risk evaluation',
+        category='shadow_mode',
+        default_value=False,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='SHADOW_MODE_STATUS',
+        value='passive',
+        value_type='string',
+        description='Shadow mode operational status (disabled, passive, active, shadow_only)',
+        category='shadow_mode',
+        default_value='passive',
+        allowed_values=['disabled', 'passive', 'active', 'shadow_only'],
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='SHADOW_RISK_SCORE_TOLERANCE',
+        value=5.0,
+        value_type='float',
+        description='Maximum allowed risk score difference between shadow and actual evaluation',
+        category='shadow_mode',
+        default_value=5.0,
+        min_value=0.0,
+        max_value=20.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='SHADOW_TRAFFIC_SAMPLE_RATE',
+        value=1.0,
+        value_type='float',
+        description='Sampling rate for shadow traffic (0.0 to 1.0)',
+        category='shadow_mode',
+        default_value=1.0,
+        min_value=0.0,
+        max_value=1.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='SHADOW_MAX_QUEUE_SIZE',
+        value=10000,
+        value_type='integer',
+        description='Maximum number of shadow traffic records to keep in memory',
+        category='shadow_mode',
+        default_value=10000,
+        min_value=1000,
+        max_value=100000,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='SHADOW_MAX_COMPARISONS',
+        value=5000,
+        value_type='integer',
+        description='Maximum number of comparison results to keep in memory',
+        category='shadow_mode',
+        default_value=5000,
+        min_value=500,
+        max_value=50000,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='DUAL_WRITE_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable dual write persistence (Database + Kafka)',
+        category='persistence',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='DUAL_WRITE_KAFKA_ENABLED',
+        value=False,
+        value_type='boolean',
+        description='Enable Kafka producer for dual write',
+        category='persistence',
+        default_value=False,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='KAFKA_BOOTSTRAP_SERVERS',
+        value='localhost:9092',
+        value_type='string',
+        description='Kafka bootstrap servers list',
+        category='kafka',
+        default_value='localhost:9092',
+        is_dynamic=False
+    ),
+    ThresholdConfig(
+        key='KAFKA_TOPIC_RISK_EXPLANATION',
+        value='risk_explanations',
+        value_type='string',
+        description='Kafka topic for risk explanation records',
+        category='kafka',
+        default_value='risk_explanations',
+        is_dynamic=False
+    ),
+    ThresholdConfig(
+        key='KAFKA_TOPIC_SHADOW_COMPARISON',
+        value='shadow_comparisons',
+        value_type='string',
+        description='Kafka topic for shadow comparison records',
+        category='kafka',
+        default_value='shadow_comparisons',
+        is_dynamic=False
+    ),
+    ThresholdConfig(
+        key='KAFKA_TOPIC_DEVIATION_ALERT',
+        value='deviation_alerts',
+        value_type='string',
+        description='Kafka topic for deviation alert records',
+        category='kafka',
+        default_value='deviation_alerts',
+        is_dynamic=False
+    ),
+    ThresholdConfig(
+        key='KAFKA_ACKS',
+        value='all',
+        value_type='string',
+        description='Kafka producer acknowledgment level',
+        category='kafka',
+        default_value='all',
+        allowed_values=['0', '1', 'all'],
+        is_dynamic=False
+    ),
+    ThresholdConfig(
+        key='KAFKA_RETRIES',
+        value=3,
+        value_type='integer',
+        description='Number of retries for Kafka producer',
+        category='kafka',
+        default_value=3,
+        min_value=0,
+        max_value=10,
+        is_dynamic=False
+    ),
+    ThresholdConfig(
+        key='DUAL_WRITE_MAX_RETRIES',
+        value=3,
+        value_type='integer',
+        description='Maximum retry attempts for failed writes',
+        category='persistence',
+        default_value=3,
+        min_value=0,
+        max_value=10,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='DUAL_WRITE_RETRY_INTERVAL',
+        value=60,
+        value_type='integer',
+        description='Interval in seconds between retry attempts',
+        category='persistence',
+        default_value=60,
+        min_value=10,
+        max_value=300,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='DUAL_WRITE_MAX_FAILED_WRITES',
+        value=1000,
+        value_type='integer',
+        description='Maximum number of failed writes to keep in retry queue',
+        category='persistence',
+        default_value=1000,
+        min_value=100,
+        max_value=10000,
+        is_dynamic=True
+    ),
 ]
 
 

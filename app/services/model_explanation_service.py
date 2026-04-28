@@ -9,6 +9,14 @@ from enum import Enum
 from collections import defaultdict
 from flask import current_app
 
+from app.services.feature_engine_service import PrivacyProtector
+from app.services.dual_write_service import (
+    DualWritePersistenceService,
+    dual_write_service,
+    WriteStatus
+)
+from app.services.config_center_service import config_center
+
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +189,7 @@ class FeatureContributionAnalyzer:
         features: List[float],
         original_values: Dict[str, Any],
         risk_details: List[Dict[str, Any]],
-        config_center: Any
+        config_center_ref: Any
     ) -> Tuple[List[FeatureContribution], List[str]]:
         
         contributions = []
@@ -203,7 +211,7 @@ class FeatureContributionAnalyzer:
                 value,
                 original_value,
                 risk_details,
-                config_center
+                config_center_ref
             )
             
             total_contribution += abs(raw_contribution)
@@ -253,7 +261,7 @@ class FeatureContributionAnalyzer:
         normalized_value: float,
         original_value: Any,
         risk_details: List[Dict[str, Any]],
-        config_center: Any
+        config_center_ref: Any
     ) -> float:
         
         for detail in risk_details:
@@ -293,30 +301,30 @@ class FeatureContributionAnalyzer:
         
         if feature_name == 'transaction_amount':
             from decimal import Decimal
-            high_threshold = config_center.get('RISK_HIGH_AMOUNT_THRESHOLD', Decimal('50000'))
-            critical_threshold = config_center.get('RISK_CRITICAL_AMOUNT_THRESHOLD', Decimal('200000'))
+            high_threshold = config_center_ref.get('RISK_HIGH_AMOUNT_THRESHOLD', Decimal('50000'))
+            critical_threshold = config_center_ref.get('RISK_CRITICAL_AMOUNT_THRESHOLD', Decimal('200000'))
             
             if isinstance(original_value, (int, float, Decimal)):
                 amount = Decimal(str(original_value))
                 if amount > critical_threshold:
-                    return config_center.get('RISK_AMOUNT_SCORE_CRITICAL', 35)
+                    return config_center_ref.get('RISK_AMOUNT_SCORE_CRITICAL', 35)
                 elif amount > high_threshold:
-                    return config_center.get('RISK_AMOUNT_SCORE_HIGH', 20)
+                    return config_center_ref.get('RISK_AMOUNT_SCORE_HIGH', 20)
         
         if feature_name == 'is_new_payee' and normalized_value > 0.5:
-            return config_center.get('RISK_NEW_PAYEE_SCORE', 15)
+            return config_center_ref.get('RISK_NEW_PAYEE_SCORE', 15)
         
         if feature_name == 'is_new_location' and normalized_value > 0.5:
-            return config_center.get('RISK_NEW_LOCATION_SCORE', 25)
+            return config_center_ref.get('RISK_NEW_LOCATION_SCORE', 25)
         
         if feature_name == 'is_new_device' and normalized_value > 0.5:
-            return config_center.get('RISK_NEW_DEVICE_SCORE', 15)
+            return config_center_ref.get('RISK_NEW_DEVICE_SCORE', 15)
         
         if feature_name == 'is_cross_border' and normalized_value > 0.5:
-            return config_center.get('RISK_CROSS_BORDER_SCORE', 30)
+            return config_center_ref.get('RISK_CROSS_BORDER_SCORE', 30)
         
         if feature_name == 'amount_z_score':
-            z_threshold = config_center.get('RISK_ZSCORE_UNUSUAL_THRESHOLD', 2.0)
+            z_threshold = config_center_ref.get('RISK_ZSCORE_UNUSUAL_THRESHOLD', 2.0)
             if abs(normalized_value) > z_threshold:
                 return min(abs(normalized_value) * 5, 20)
         
@@ -347,39 +355,39 @@ class DecisionRuleExtractor:
         risk_details: List[Dict[str, Any]],
         risk_score: float,
         risk_level: str,
-        config_center: Any
+        config_center_ref: Any
     ) -> List[Dict[str, Any]]:
         
         rules = []
         
         for detail in risk_details:
-            rule = DecisionRuleExtractor._detail_to_rule(detail, config_center)
+            rule = DecisionRuleExtractor._detail_to_rule(detail, config_center_ref)
             if rule:
                 rules.append(rule)
         
-        if risk_score >= config_center.get('RISK_BLOCK_THRESHOLD', 70):
+        if risk_score >= config_center_ref.get('RISK_BLOCK_THRESHOLD', 70):
             rules.append({
                 'rule_type': 'threshold',
-                'condition': f'risk_score >= {config_center.get("RISK_BLOCK_THRESHOLD", 70)}',
+                'condition': f'risk_score >= {config_center_ref.get("RISK_BLOCK_THRESHOLD", 70)}',
                 'outcome': 'block',
                 'actual_value': risk_score,
-                'threshold_value': config_center.get('RISK_BLOCK_THRESHOLD', 70)
+                'threshold_value': config_center_ref.get('RISK_BLOCK_THRESHOLD', 70)
             })
-        elif risk_score >= config_center.get('RISK_APPROVAL_THRESHOLD', 50):
+        elif risk_score >= config_center_ref.get('RISK_APPROVAL_THRESHOLD', 50):
             rules.append({
                 'rule_type': 'threshold',
-                'condition': f'risk_score >= {config_center.get("RISK_APPROVAL_THRESHOLD", 50)}',
+                'condition': f'risk_score >= {config_center_ref.get("RISK_APPROVAL_THRESHOLD", 50)}',
                 'outcome': 'approval_required',
                 'actual_value': risk_score,
-                'threshold_value': config_center.get('RISK_APPROVAL_THRESHOLD', 50)
+                'threshold_value': config_center_ref.get('RISK_APPROVAL_THRESHOLD', 50)
             })
-        elif risk_score >= config_center.get('RISK_VERIFICATION_THRESHOLD', 30):
+        elif risk_score >= config_center_ref.get('RISK_VERIFICATION_THRESHOLD', 30):
             rules.append({
                 'rule_type': 'threshold',
-                'condition': f'risk_score >= {config_center.get("RISK_VERIFICATION_THRESHOLD", 30)}',
+                'condition': f'risk_score >= {config_center_ref.get("RISK_VERIFICATION_THRESHOLD", 30)}',
                 'outcome': 'verification_required',
                 'actual_value': risk_score,
-                'threshold_value': config_center.get('RISK_VERIFICATION_THRESHOLD', 30)
+                'threshold_value': config_center_ref.get('RISK_VERIFICATION_THRESHOLD', 30)
             })
         
         return rules
@@ -387,7 +395,7 @@ class DecisionRuleExtractor:
     @staticmethod
     def _detail_to_rule(
         detail: Dict[str, Any],
-        config_center: Any
+        config_center_ref: Any
     ) -> Optional[Dict[str, Any]]:
         
         detail_type = detail.get('type', '')
@@ -398,12 +406,12 @@ class DecisionRuleExtractor:
         rule_map = {
             'high_amount': {
                 'rule_type': 'amount_threshold',
-                'condition': f'amount > {config_center.get("RISK_HIGH_AMOUNT_THRESHOLD", Decimal("50000"))}',
+                'condition': f'amount > {config_center_ref.get("RISK_HIGH_AMOUNT_THRESHOLD", Decimal("50000"))}',
                 'outcome': 'risk_contribution'
             },
             'critical_amount': {
                 'rule_type': 'amount_threshold',
-                'condition': f'amount > {config_center.get("RISK_CRITICAL_AMOUNT_THRESHOLD", Decimal("200000"))}',
+                'condition': f'amount > {config_center_ref.get("RISK_CRITICAL_AMOUNT_THRESHOLD", Decimal("200000"))}',
                 'outcome': 'high_risk'
             },
             'new_location': {
@@ -428,12 +436,12 @@ class DecisionRuleExtractor:
             },
             'high_frequency': {
                 'rule_type': 'frequency_check',
-                'condition': f'transactions_last_hour >= {config_center.get("RISK_HIGH_FREQUENCY_THRESHOLD", 10)}',
+                'condition': f'transactions_last_hour >= {config_center_ref.get("RISK_HIGH_FREQUENCY_THRESHOLD", 10)}',
                 'outcome': 'risk_contribution'
             },
             'moderate_frequency': {
                 'rule_type': 'frequency_check',
-                'condition': f'transactions_last_hour >= {config_center.get("RISK_MODERATE_FREQUENCY_THRESHOLD", 5)}',
+                'condition': f'transactions_last_hour >= {config_center_ref.get("RISK_MODERATE_FREQUENCY_THRESHOLD", 5)}',
                 'outcome': 'risk_contribution'
             },
             'cross_border': {
@@ -463,12 +471,35 @@ class DecisionRuleExtractor:
 
 class ModelExplanationLogger:
     
-    def __init__(self, config_center: Any):
-        self.config_center = config_center
+    def __init__(self, config_center_ref: Any, persistence_service: Optional[DualWritePersistenceService] = None):
+        self.config_center = config_center_ref
         self.analyzer = FeatureContributionAnalyzer()
         self.rule_extractor = DecisionRuleExtractor()
-        self._in_memory_log: List[ModelExplanation] = []
-        self._max_memory_logs = 1000
+        self.persistence_service = persistence_service or dual_write_service
+        
+        self._initialized = False
+        self._stats = {
+            'total_explanations': 0,
+            'database_writes': 0,
+            'kafka_writes': 0,
+            'write_failures': 0,
+            'partial_writes': 0
+        }
+        
+        logger.info('ModelExplanationLogger initialized with DualWrite persistence')
+    
+    def initialize(self) -> bool:
+        if self._initialized:
+            return True
+        
+        try:
+            self.persistence_service.initialize()
+            self._initialized = True
+            logger.info('ModelExplanationLogger persistence initialized')
+            return True
+        except Exception as e:
+            logger.error(f'Failed to initialize ModelExplanationLogger: {e}')
+            return False
     
     def create_explanation(
         self,
@@ -479,8 +510,6 @@ class ModelExplanationLogger:
         fallback_used: bool = False,
         fallback_reason: str = ''
     ) -> ModelExplanation:
-        
-        from app.services.feature_engine_service import PrivacyProtector
         
         original_values = self._extract_original_values(
             transaction_data,
@@ -493,7 +522,7 @@ class ModelExplanationLogger:
             features=features,
             original_values=original_values,
             risk_details=risk_details,
-            config_center=self.config_center
+            config_center_ref=self.config_center
         )
         
         decision_outcome = self._determine_decision_outcome(risk_result)
@@ -502,7 +531,7 @@ class ModelExplanationLogger:
             risk_details=risk_details,
             risk_score=risk_result.get('risk_score', 0),
             risk_level=risk_result.get('risk_level', 'low'),
-            config_center=self.config_center
+            config_center_ref=self.config_center
         )
         
         ip_address = transaction_data.get('ip_address', '')
@@ -532,7 +561,22 @@ class ModelExplanationLogger:
             device_id_hash=device_hash if device_hash else None
         )
         
-        self._log_explanation(explanation)
+        write_result = self._persist_explanation(explanation)
+        
+        self._stats['total_explanations'] += 1
+        
+        if write_result:
+            if write_result.overall_status == WriteStatus.SUCCESS:
+                self._stats['database_writes'] += 1
+                self._stats['kafka_writes'] += 1
+            elif write_result.overall_status == WriteStatus.PARTIAL_SUCCESS:
+                self._stats['partial_writes'] += 1
+                if write_result.database_result and write_result.database_result.status == WriteStatus.SUCCESS:
+                    self._stats['database_writes'] += 1
+                if write_result.kafka_result and write_result.kafka_result.status == WriteStatus.SUCCESS:
+                    self._stats['kafka_writes'] += 1
+            else:
+                self._stats['write_failures'] += 1
         
         return explanation
     
@@ -589,56 +633,39 @@ class ModelExplanationLogger:
         random_suffix = ''.join(random.choices(string.ascii_uppercase + string.digits, k=8))
         return f'EXP{timestamp}{random_suffix}'
     
-    def _log_explanation(self, explanation: ModelExplanation) -> None:
-        self._in_memory_log.append(explanation)
-        
-        if len(self._in_memory_log) > self._max_memory_logs:
-            self._in_memory_log = self._in_memory_log[-self._max_memory_logs:]
-        
+    def _persist_explanation(self, explanation: ModelExplanation):
         try:
-            self._write_to_audit_log(explanation)
+            write_result = self.persistence_service.write_model_explanation(explanation, sync=True)
+            return write_result
         except Exception as e:
-            logger.warning(f'Failed to write explanation to audit log: {e}')
+            logger.error(f'Failed to persist explanation {explanation.explanation_id}: {e}')
+            return None
     
-    def _write_to_audit_log(self, explanation: ModelExplanation) -> None:
+    def get_explanation(self, explanation_id: str) -> Optional[Dict[str, Any]]:
         try:
             from app import db
-            from app.models import AuditLog
-            from flask_login import current_user
+            from app.models import RiskExplanationRecord
             
-            audit_log = AuditLog(
-                user_id=explanation.user_id,
-                action='risk_evaluation',
-                resource='risk_engine',
-                resource_id=explanation.explanation_id,
-                status='success',
-                details=json.dumps({
-                    'explanation_id': explanation.explanation_id,
-                    'transaction_id': explanation.transaction_id,
-                    'trace_id': explanation.trace_id,
-                    'risk_score': explanation.risk_score,
-                    'risk_level': explanation.risk_level,
-                    'decision_outcome': explanation.decision_outcome.value,
-                    'top_contributors': explanation.top_contributors,
-                    'fallback_used': explanation.fallback_used,
-                    'ip_hash': explanation.ip_address_hash,
-                    'device_hash': explanation.device_id_hash
-                }, ensure_ascii=False, default=str),
-                ip_address=None
-            )
+            record = RiskExplanationRecord.query.filter_by(
+                record_id=explanation_id
+            ).first()
             
-            db.session.add(audit_log)
-            db.session.commit()
+            if record:
+                payload = json.loads(record.payload)
+                payload['_meta'] = {
+                    'record_id': record.record_id,
+                    'created_at': record.created_at.isoformat(),
+                    'hash_valid': record.verify_signature(),
+                    'kafka_offset': record.kafka_offset,
+                    'kafka_partition': record.kafka_partition
+                }
+                return payload
+            
+            return None
             
         except Exception as e:
-            logger.error(f'Failed to save explanation to database: {e}')
-            db.session.rollback()
-    
-    def get_explanation(self, explanation_id: str) -> Optional[ModelExplanation]:
-        for exp in self._in_memory_log:
-            if exp.explanation_id == explanation_id:
-                return exp
-        return None
+            logger.error(f'Failed to get explanation {explanation_id}: {e}')
+            return None
     
     def get_recent_explanations(
         self,
@@ -647,15 +674,42 @@ class ModelExplanationLogger:
         limit: int = 50
     ) -> List[Dict[str, Any]]:
         
-        filtered = self._in_memory_log
-        
-        if user_id is not None:
-            filtered = [e for e in filtered if e.user_id == user_id]
-        
-        if decision_outcome is not None:
-            filtered = [e for e in filtered if e.decision_outcome == decision_outcome]
-        
-        return [e.to_dict() for e in filtered[-limit:]]
+        try:
+            from app import db
+            from app.models import RiskExplanationRecord
+            
+            query = RiskExplanationRecord.query
+            
+            if user_id is not None:
+                query = query.filter_by(user_id=user_id)
+            
+            query = query.order_by(RiskExplanationRecord.created_at.desc())
+            records = query.limit(limit).all()
+            
+            results = []
+            for record in records:
+                try:
+                    payload = json.loads(record.payload)
+                    payload['_meta'] = {
+                        'record_id': record.record_id,
+                        'record_type': record.record_type,
+                        'created_at': record.created_at.isoformat(),
+                        'hash_valid': record.verify_signature()
+                    }
+                    
+                    if decision_outcome:
+                        if payload.get('decision_outcome') == decision_outcome.value:
+                            results.append(payload)
+                    else:
+                        results.append(payload)
+                except json.JSONDecodeError:
+                    continue
+            
+            return results
+            
+        except Exception as e:
+            logger.error(f'Failed to get recent explanations: {e}')
+            return []
     
     def get_contribution_summary(
         self,
@@ -668,66 +722,107 @@ class ModelExplanationLogger:
         if end_time is None:
             end_time = datetime.utcnow()
         
-        filtered = [
-            e for e in self._in_memory_log
-            if start_time <= e.created_at <= end_time
-        ]
-        
-        feature_stats: Dict[str, Dict[str, Any]] = defaultdict(lambda: {
-            'count': 0,
-            'total_contribution': 0.0,
-            'critical_count': 0,
-            'high_count': 0,
-            'block_count': 0
-        })
-        
-        outcome_counts = {
-            'allow': 0,
-            'verify': 0,
-            'approval': 0,
-            'block': 0
-        }
-        
-        for exp in filtered:
-            outcome_counts[exp.decision_outcome.value] += 1
+        try:
+            from app import db
+            from app.models import RiskExplanationRecord
             
-            for contrib in exp.feature_contributions:
-                stats = feature_stats[contrib.feature_name]
-                stats['count'] += 1
-                stats['total_contribution'] += contrib.raw_contribution
-                
-                if contrib.importance_level == FeatureImportanceLevel.CRITICAL:
-                    stats['critical_count'] += 1
-                elif contrib.importance_level == FeatureImportanceLevel.HIGH:
-                    stats['high_count'] += 1
-                
-                if exp.decision_outcome == DecisionOutcome.BLOCK:
-                    stats['block_count'] += 1
-        
-        sorted_features = sorted(
-            feature_stats.items(),
-            key=lambda x: x[1]['total_contribution'],
-            reverse=True
-        )
-        
-        return {
-            'period': {
-                'start': start_time.isoformat(),
-                'end': end_time.isoformat(),
-                'total_evaluations': len(filtered)
-            },
-            'outcome_distribution': outcome_counts,
-            'top_risk_factors': [
-                {
-                    'feature_name': name,
-                    'stats': {
-                        'occurrences': stats['count'],
-                        'total_score_contribution': round(stats['total_contribution'], 2),
-                        'critical_triggers': stats['critical_count'],
-                        'high_triggers': stats['high_count'],
-                        'blocked_transactions': stats['block_count']
+            query = RiskExplanationRecord.query.filter(
+                RiskExplanationRecord.created_at >= start_time,
+                RiskExplanationRecord.created_at <= end_time
+            )
+            
+            total_evaluations = query.count()
+            
+            records = query.all()
+            
+            feature_stats: Dict[str, Dict[str, Any]] = defaultdict(lambda: {
+                'count': 0,
+                'total_contribution': 0.0,
+                'critical_count': 0,
+                'high_count': 0,
+                'block_count': 0
+            })
+            
+            outcome_counts = {
+                'allow': 0,
+                'verify': 0,
+                'approval': 0,
+                'block': 0
+            }
+            
+            for record in records:
+                try:
+                    payload = json.loads(record.payload)
+                    
+                    outcome = payload.get('decision_outcome', 'allow')
+                    outcome_counts[outcome] = outcome_counts.get(outcome, 0) + 1
+                    
+                    for contrib in payload.get('feature_contributions', []):
+                        stats = feature_stats[contrib.get('feature_name', 'unknown')]
+                        stats['count'] += 1
+                        stats['total_contribution'] += contrib.get('raw_contribution', 0)
+                        
+                        importance = contrib.get('importance_level', '')
+                        if importance == 'critical':
+                            stats['critical_count'] += 1
+                        elif importance == 'high':
+                            stats['high_count'] += 1
+                        
+                        if outcome == 'block':
+                            stats['block_count'] += 1
+                            
+                except json.JSONDecodeError:
+                    continue
+            
+            sorted_features = sorted(
+                feature_stats.items(),
+                key=lambda x: x[1]['total_contribution'],
+                reverse=True
+            )
+            
+            return {
+                'period': {
+                    'start': start_time.isoformat(),
+                    'end': end_time.isoformat(),
+                    'total_evaluations': total_evaluations
+                },
+                'outcome_distribution': outcome_counts,
+                'top_risk_factors': [
+                    {
+                        'feature_name': name,
+                        'stats': {
+                            'occurrences': stats['count'],
+                            'total_score_contribution': round(stats['total_contribution'], 2),
+                            'critical_triggers': stats['critical_count'],
+                            'high_triggers': stats['high_count'],
+                            'blocked_transactions': stats['block_count']
+                        }
                     }
-                }
-                for name, stats in sorted_features[:10]
-            ]
+                    for name, stats in sorted_features[:10]
+                ]
+            }
+            
+        except Exception as e:
+            logger.error(f'Failed to get contribution summary: {e}')
+            return {
+                'period': {
+                    'start': start_time.isoformat(),
+                    'end': end_time.isoformat(),
+                    'total_evaluations': 0
+                },
+                'outcome_distribution': {},
+                'top_risk_factors': [],
+                'error': str(e)
+            }
+    
+    def get_stats(self) -> Dict[str, Any]:
+        return {
+            **self._stats,
+            'persistence_stats': self.persistence_service.get_stats()
         }
+    
+    def process_failed_writes(self) -> int:
+        return self.persistence_service.process_retries()
+
+
+model_explanation_logger = ModelExplanationLogger(config_center)
