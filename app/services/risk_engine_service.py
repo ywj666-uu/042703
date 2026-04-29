@@ -91,6 +91,24 @@ from app.services.cross_border_hub_service import (
     ComplianceCheck,
     PaymentDirection
 )
+from app.services.streaming_feature_engine_service import (
+    streaming_feature_engine,
+    RealTimeFeatureSet,
+    BaselineDeviationResult,
+    BaselineStatus
+)
+from app.services.dynamic_policy_engine_service import (
+    dynamic_policy_engine,
+    RiskPolicy,
+    PolicyEvaluationResult,
+    PolicyStatus
+)
+from app.services.secure_aggregation_service import (
+    secagg_protocol,
+    SecAggRound,
+    SecAggPhase,
+    SecAggStatus
+)
 
 logger = logging.getLogger(__name__)
 
@@ -423,6 +441,10 @@ class EnhancedRiskEngine:
         self.xai_service = xai_service
         self.cross_border_hub = cross_border_hub
         
+        self.streaming_feature_engine = streaming_feature_engine
+        self.dynamic_policy_engine = dynamic_policy_engine
+        self.secagg_protocol = secagg_protocol
+        
         self.shadow_enabled = self.config_center.get('SHADOW_MODE_ENABLED', False)
         self.shadow_mode = self.config_center.get('SHADOW_MODE_STATUS', ShadowModeStatus.PASSIVE.value)
         
@@ -430,6 +452,12 @@ class EnhancedRiskEngine:
         self.federated_enabled = self.config_center.get('FEDERATED_LEARNING_ENABLED', True)
         self.xai_enabled = self.config_center.get('XAI_ENABLED', True)
         self.cross_border_enabled = self.config_center.get('CROSS_BORDER_HUB_ENABLED', True)
+        
+        self.streaming_enabled = self.config_center.get('STREAMING_ENGINE_ENABLED', True)
+        self.dynamic_policy_enabled = self.config_center.get('DYNAMIC_POLICY_ENGINE_ENABLED', True)
+        self.secagg_enabled = self.config_center.get('SECAGG_ENABLED', True)
+        
+        self.use_dynamic_thresholds = self.config_center.get('USE_DYNAMIC_THRESHOLDS', True)
         
         self.user_profiles: Dict[int, UserBehaviorProfile] = {}
         self._profile_cache_ttl_seconds = 3600
@@ -440,6 +468,9 @@ class EnhancedRiskEngine:
         self._initialize_shadow_mode_callbacks()
         self._initialize_stgnn_callbacks()
         self._initialize_federated_callbacks()
+        self._initialize_streaming_callbacks()
+        self._initialize_dynamic_policy_callbacks()
+        self._initialize_secagg_callbacks()
     
     def _register_config_listeners(self):
         @self.config_center.add_listener('RISK_ENGINE_ENABLED')
@@ -486,6 +517,26 @@ class EnhancedRiskEngine:
         def on_cross_border_enabled_change(event: ConfigChangeEvent):
             self.cross_border_enabled = event.new_value
             logger.info(f'Cross-border hub enabled: {event.new_value}')
+        
+        @self.config_center.add_listener('STREAMING_ENGINE_ENABLED')
+        def on_streaming_enabled_change(event: ConfigChangeEvent):
+            self.streaming_enabled = event.new_value
+            logger.info(f'Streaming feature engine enabled: {event.new_value}')
+        
+        @self.config_center.add_listener('DYNAMIC_POLICY_ENGINE_ENABLED')
+        def on_dynamic_policy_enabled_change(event: ConfigChangeEvent):
+            self.dynamic_policy_enabled = event.new_value
+            logger.info(f'Dynamic policy engine enabled: {event.new_value}')
+        
+        @self.config_center.add_listener('SECAGG_ENABLED')
+        def on_secagg_enabled_change(event: ConfigChangeEvent):
+            self.secagg_enabled = event.new_value
+            logger.info(f'Secure Aggregation enabled: {event.new_value}')
+        
+        @self.config_center.add_listener('USE_DYNAMIC_THRESHOLDS')
+        def on_dynamic_thresholds_change(event: ConfigChangeEvent):
+            self.use_dynamic_thresholds = event.new_value
+            logger.info(f'Use dynamic thresholds: {event.new_value}')
     
     def _initialize_shadow_mode_callbacks(self):
         if not self.shadow_service:
@@ -738,6 +789,60 @@ class EnhancedRiskEngine:
             except Exception as e:
                 logger.warning(f'Failed to submit shadow traffic: {e}')
         
+        realtime_features = None
+        streaming_anomaly_score = 0.0
+        if self.streaming_enabled and self.streaming_feature_engine and user_id:
+            try:
+                self.streaming_feature_engine.submit_transaction_event(
+                    user_id=user_id,
+                    amount=transaction_data.get('amount', Decimal('0')),
+                    currency=transaction_data.get('currency', 'CNY'),
+                    latitude=transaction_data.get('latitude'),
+                    longitude=transaction_data.get('longitude'),
+                    device_fingerprint=transaction_data.get('device_fingerprint'),
+                    payee_id=transaction_data.get('payee_id'),
+                    is_cross_border=transaction_data.get('is_cross_border', False),
+                    metadata={'trace_id': trace_id}
+                )
+                
+                realtime_features = self.streaming_feature_engine.get_user_features(user_id)
+                
+                if realtime_features and realtime_features.deviations:
+                    streaming_anomaly_score = self.streaming_feature_engine.calculate_anomaly_score_from_deviations(
+                        realtime_features.deviations
+                    )
+                
+                logger.debug(
+                    f'Streaming features submitted: user_id={user_id}, '
+                    f'deviations={len(realtime_features.deviations) if realtime_features else 0}, '
+                    f'anomaly_score={streaming_anomaly_score}'
+                )
+                
+            except Exception as e:
+                logger.error(f'Streaming feature processing failed: {e}')
+        
+        policy_evaluation = None
+        policy_risk_score = 0.0
+        if self.dynamic_policy_enabled and self.dynamic_policy_engine and user_id:
+            try:
+                policy_evaluation = self.dynamic_policy_engine.evaluate_transaction(
+                    user_id=user_id,
+                    transaction_data=transaction_data,
+                    realtime_features=realtime_features
+                )
+                
+                if policy_evaluation:
+                    policy_risk_score = policy_evaluation.total_risk_score
+                    
+                    logger.debug(
+                        f'Dynamic policy evaluation: user_id={user_id}, '
+                        f'risk_score={policy_risk_score}, '
+                        f'risk_level={policy_evaluation.risk_level}'
+                    )
+                    
+            except Exception as e:
+                logger.error(f'Dynamic policy evaluation failed: {e}')
+        
         fallback_used = False
         fallback_reason = ''
         
@@ -940,6 +1045,93 @@ class EnhancedRiskEngine:
             except Exception as e:
                 logger.error(f'Federated risk assessment failed: {e}')
         
+        if streaming_anomaly_score > 0:
+            try:
+                streaming_weight = self.config_center.get('STREAMING_SCORE_WEIGHT', 0.4)
+                
+                if streaming_anomaly_score >= 20:
+                    result['streaming_anomaly'] = {
+                        'anomaly_score': streaming_anomaly_score,
+                        'deviation_count': len(realtime_features.deviations) if realtime_features else 0,
+                        'weight_used': streaming_weight
+                    }
+                    
+                    if realtime_features and realtime_features.deviations:
+                        result['streaming_anomaly']['deviations'] = [
+                            d.to_dict() for d in realtime_features.deviations
+                        ]
+                    
+                    additional_score = streaming_anomaly_score * streaming_weight
+                    risk_score = min(risk_score + additional_score, 100)
+                    
+                    if risk_score >= block_threshold:
+                        risk_level = 'critical'
+                    elif risk_score >= approval_threshold:
+                        risk_level = 'high'
+                    elif risk_score >= verify_threshold:
+                        risk_level = 'medium'
+                    
+                    result['risk_score'] = int(risk_score)
+                    result['risk_level'] = risk_level
+                    result['decision_outcome'] = self._determine_decision_outcome(
+                        risk_score, block_threshold, approval_threshold, verify_threshold
+                    )
+                    result['needs_verification'] = risk_score >= verify_threshold
+                    result['needs_approval'] = risk_score >= approval_threshold
+                    result['should_block'] = risk_score >= block_threshold
+                
+                logger.info(
+                    f'Streaming anomaly detection: trace_id={trace_id}, '
+                    f'anomaly_score={streaming_anomaly_score}, '
+                    f'additional_score={additional_score}'
+                )
+                
+            except Exception as e:
+                logger.error(f'Streaming anomaly processing failed: {e}')
+        
+        if policy_risk_score > 0:
+            try:
+                policy_weight = self.config_center.get('DYNAMIC_POLICY_SCORE_WEIGHT', 0.6)
+                
+                if policy_risk_score >= 10:
+                    result['dynamic_policy'] = {
+                        'risk_score': policy_risk_score,
+                        'risk_level': policy_evaluation.risk_level if policy_evaluation else 'unknown',
+                        'weight_used': policy_weight
+                    }
+                    
+                    if policy_evaluation:
+                        result['dynamic_policy']['policy_results_count'] = len(policy_evaluation.policy_results)
+                        result['dynamic_policy']['dynamic_thresholds_used'] = policy_evaluation.dynamic_thresholds_used
+                    
+                    additional_score = policy_risk_score * policy_weight
+                    risk_score = min(risk_score + additional_score, 100)
+                    
+                    if risk_score >= block_threshold:
+                        risk_level = 'critical'
+                    elif risk_score >= approval_threshold:
+                        risk_level = 'high'
+                    elif risk_score >= verify_threshold:
+                        risk_level = 'medium'
+                    
+                    result['risk_score'] = int(risk_score)
+                    result['risk_level'] = risk_level
+                    result['decision_outcome'] = self._determine_decision_outcome(
+                        risk_score, block_threshold, approval_threshold, verify_threshold
+                    )
+                    result['needs_verification'] = risk_score >= verify_threshold
+                    result['needs_approval'] = risk_score >= approval_threshold
+                    result['should_block'] = risk_score >= block_threshold
+                
+                logger.info(
+                    f'Dynamic policy evaluation: trace_id={trace_id}, '
+                    f'risk_score={policy_risk_score}, '
+                    f'additional_score={additional_score}'
+                )
+                
+            except Exception as e:
+                logger.error(f'Dynamic policy processing failed: {e}')
+        
         xai_explanation = None
         if self.xai_enabled and self.xai_service:
             try:
@@ -1024,8 +1216,14 @@ class EnhancedRiskEngine:
             'federated_enabled': self.federated_enabled,
             'xai_enabled': self.xai_enabled,
             'cross_border_enabled': self.cross_border_enabled,
+            'streaming_enabled': self.streaming_enabled,
+            'dynamic_policy_enabled': self.dynamic_policy_enabled,
+            'secagg_enabled': self.secagg_enabled,
+            'use_dynamic_thresholds': self.use_dynamic_thresholds,
             'stgnn_anomaly_score': stgnn_anomaly_score,
             'federated_score': federated_score,
+            'streaming_anomaly_score': streaming_anomaly_score,
+            'policy_risk_score': policy_risk_score,
             'total_risk_score': risk_score
         }
         
@@ -1543,6 +1741,24 @@ class EnhancedRiskEngine:
         
         logger.info('Federated learning callbacks initialized')
     
+    def _initialize_streaming_callbacks(self):
+        if not self.streaming_feature_engine:
+            return
+        
+        logger.info('Streaming feature engine callbacks initialized')
+    
+    def _initialize_dynamic_policy_callbacks(self):
+        if not self.dynamic_policy_engine:
+            return
+        
+        logger.info('Dynamic policy engine callbacks initialized')
+    
+    def _initialize_secagg_callbacks(self):
+        if not self.secagg_protocol:
+            return
+        
+        logger.info('Secure Aggregation callbacks initialized')
+    
     def get_stgnn_status(self) -> Dict[str, Any]:
         if not self.stgnn_service:
             return {
@@ -1693,6 +1909,122 @@ class EnhancedRiskEngine:
         partners = self.cross_border_hub.partners.values()
         return [p.to_dict() for p in partners if p.is_active]
     
+    def get_streaming_status(self) -> Dict[str, Any]:
+        if not self.streaming_feature_engine:
+            return {
+                'enabled': False,
+                'stats': {}
+            }
+        
+        return {
+            'enabled': self.streaming_enabled,
+            **self.streaming_feature_engine.get_engine_stats()
+        }
+    
+    def get_user_realtime_features(self, user_id: int) -> Optional[Dict[str, Any]]:
+        if not self.streaming_feature_engine:
+            return None
+        
+        features = self.streaming_feature_engine.get_user_features(user_id)
+        if features:
+            return features.to_dict()
+        return None
+    
+    def submit_streaming_event(self, transaction_data: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.streaming_feature_engine or not self.streaming_enabled:
+            return {'error': 'Streaming feature engine not enabled'}
+        
+        user_id = transaction_data.get('user_id')
+        if not user_id:
+            return {'error': 'user_id required'}
+        
+        self.streaming_feature_engine.submit_transaction_event(
+            user_id=user_id,
+            amount=transaction_data.get('amount', Decimal('0')),
+            currency=transaction_data.get('currency', 'CNY'),
+            latitude=transaction_data.get('latitude'),
+            longitude=transaction_data.get('longitude'),
+            device_fingerprint=transaction_data.get('device_fingerprint'),
+            payee_id=transaction_data.get('payee_id'),
+            is_cross_border=transaction_data.get('is_cross_border', False),
+            metadata=transaction_data
+        )
+        
+        return {'success': True, 'message': 'Event submitted'}
+    
+    def get_dynamic_policy_status(self) -> Dict[str, Any]:
+        if not self.dynamic_policy_engine:
+            return {
+                'enabled': False,
+                'stats': {}
+            }
+        
+        return {
+            'enabled': self.dynamic_policy_enabled,
+            'use_dynamic_thresholds': self.use_dynamic_thresholds,
+            **self.dynamic_policy_engine.get_engine_stats()
+        }
+    
+    def evaluate_dynamic_policies(
+        self,
+        user_id: int,
+        transaction_data: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        if not self.dynamic_policy_engine or not self.dynamic_policy_enabled:
+            return None
+        
+        result = self.dynamic_policy_engine.evaluate_transaction(
+            user_id=user_id,
+            transaction_data=transaction_data
+        )
+        
+        if result:
+            return result.to_dict()
+        return None
+    
+    def add_policy(self, policy: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.dynamic_policy_engine:
+            return {'error': 'Dynamic policy engine not available'}
+        
+        try:
+            policy_obj = RiskPolicy(**policy)
+            policy_id = self.dynamic_policy_engine.add_policy(policy_obj)
+            return {'success': True, 'policy_id': policy_id}
+        except Exception as e:
+            return {'error': str(e)}
+    
+    def get_secagg_status(self) -> Dict[str, Any]:
+        if not self.secagg_protocol:
+            return {
+                'enabled': False,
+                'stats': {}
+            }
+        
+        return {
+            'enabled': self.secagg_enabled,
+            **self.secagg_protocol.get_protocol_stats()
+        }
+    
+    def start_secagg_round(self, partner_ids: List[str], model_version: str) -> Dict[str, Any]:
+        if not self.secagg_protocol or not self.secagg_enabled:
+            return {'error': 'Secure Aggregation not enabled'}
+        
+        round_id = self.secagg_protocol.start_secagg_round(
+            partner_ids=partner_ids,
+            model_version=model_version
+        )
+        
+        return {'success': True, 'round_id': round_id}
+    
+    def get_secagg_round(self, round_id: str) -> Optional[Dict[str, Any]]:
+        if not self.secagg_protocol:
+            return None
+        
+        round_data = self.secagg_protocol.get_round(round_id)
+        if round_data:
+            return round_data.to_dict()
+        return None
+    
     def get_integrated_status(self) -> Dict[str, Any]:
         return {
             'engine_enabled': self._enabled,
@@ -1716,6 +2048,19 @@ class EnhancedRiskEngine:
                 'cross_border_hub': {
                     'enabled': self.cross_border_enabled,
                     'status': self.get_cross_border_hub_status() if self.cross_border_enabled else None
+                },
+                'streaming_feature_engine': {
+                    'enabled': self.streaming_enabled,
+                    'status': self.get_streaming_status() if self.streaming_enabled else None
+                },
+                'dynamic_policy_engine': {
+                    'enabled': self.dynamic_policy_enabled,
+                    'use_dynamic_thresholds': self.use_dynamic_thresholds,
+                    'status': self.get_dynamic_policy_status() if self.dynamic_policy_enabled else None
+                },
+                'secure_aggregation': {
+                    'enabled': self.secagg_enabled,
+                    'status': self.get_secagg_status() if self.secagg_enabled else None
                 }
             },
             'model': {

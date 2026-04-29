@@ -805,6 +805,150 @@ RISK_THRESHOLD_DEFAULTS: List[ThresholdConfig] = [
         default_value=True,
         is_dynamic=True
     ),
+    ThresholdConfig(
+        key='STREAMING_ENGINE_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable streaming feature calculation engine',
+        category='streaming',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='STREAMING_SCORE_WEIGHT',
+        value=0.4,
+        value_type='float',
+        description='Weight multiplier for streaming anomaly score',
+        category='streaming',
+        default_value=0.4,
+        min_value=0.0,
+        max_value=2.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='BASELINE_ZSCORE_WARNING',
+        value=1.5,
+        value_type='float',
+        description='Z-score threshold for warning level deviation',
+        category='streaming',
+        default_value=1.5,
+        min_value=1.0,
+        max_value=3.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='BASELINE_ZSCORE_ANOMALY',
+        value=2.0,
+        value_type='float',
+        description='Z-score threshold for anomaly level deviation',
+        category='streaming',
+        default_value=2.0,
+        min_value=1.5,
+        max_value=4.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='BASELINE_ZSCORE_CRITICAL',
+        value=3.0,
+        value_type='float',
+        description='Z-score threshold for critical level deviation',
+        category='streaming',
+        default_value=3.0,
+        min_value=2.0,
+        max_value=6.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='DYNAMIC_POLICY_ENGINE_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable dynamic policy evaluation engine',
+        category='policy',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='DYNAMIC_POLICY_SCORE_WEIGHT',
+        value=0.6,
+        value_type='float',
+        description='Weight multiplier for dynamic policy risk score',
+        category='policy',
+        default_value=0.6,
+        min_value=0.0,
+        max_value=2.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='USE_DYNAMIC_THRESHOLDS',
+        value=True,
+        value_type='boolean',
+        description='Use dynamic thresholds instead of static ones',
+        category='policy',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='MAX_POLICIES_PER_EVALUATION',
+        value=10,
+        value_type='integer',
+        description='Maximum number of policies to evaluate per transaction',
+        category='policy',
+        default_value=10,
+        min_value=1,
+        max_value=50,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='SECAGG_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable Secure Aggregation (SecAgg) protocol',
+        category='federated',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='SECAGG_DROPOUT_THRESHOLD',
+        value=0.3,
+        value_type='float',
+        description='Maximum allowed dropout rate for SecAgg',
+        category='federated',
+        default_value=0.3,
+        min_value=0.0,
+        max_value=0.5,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='SECAGG_REQUIRED_PARTNERS',
+        value=2,
+        value_type='integer',
+        description='Minimum required partners for SecAgg round',
+        category='federated',
+        default_value=2,
+        min_value=1,
+        max_value=20,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='SECAGG_VERIFICATION_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable aggregation result verification',
+        category='federated',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='SECAGG_MASK_SCALE',
+        value=1000000,
+        value_type='integer',
+        description='Scale factor for mask generation in SecAgg',
+        category='federated',
+        default_value=1000000,
+        min_value=10000,
+        max_value=100000000,
+        is_dynamic=True
+    ),
 ]
 
 
