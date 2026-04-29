@@ -109,6 +109,16 @@ from app.services.secure_aggregation_service import (
     SecAggPhase,
     SecAggStatus
 )
+from app.services.enhanced_spatio_temporal_service import (
+    enhanced_spatio_temporal_service,
+    GeoFencePolygon,
+    GeoFenceType,
+    GeoFenceStatus,
+    TrajectoryPrediction,
+    TrajectoryAnomalyResult,
+    TimeZoneNormalizer,
+    UserGeoFenceProfile
+)
 
 logger = logging.getLogger(__name__)
 
@@ -445,6 +455,8 @@ class EnhancedRiskEngine:
         self.dynamic_policy_engine = dynamic_policy_engine
         self.secagg_protocol = secagg_protocol
         
+        self.enhanced_st_service = enhanced_spatio_temporal_service
+        
         self.shadow_enabled = self.config_center.get('SHADOW_MODE_ENABLED', False)
         self.shadow_mode = self.config_center.get('SHADOW_MODE_STATUS', ShadowModeStatus.PASSIVE.value)
         
@@ -459,6 +471,11 @@ class EnhancedRiskEngine:
         
         self.use_dynamic_thresholds = self.config_center.get('USE_DYNAMIC_THRESHOLDS', True)
         
+        self.enhanced_st_enabled = self.config_center.get('ENHANCED_ST_ENABLED', True)
+        self.geofencing_enabled = self.config_center.get('GEOFENCING_ENABLED', True)
+        self.trajectory_prediction_enabled = self.config_center.get('TRAJECTORY_PREDICTION_ENABLED', True)
+        self.timezone_awareness_enabled = self.config_center.get('TIMEZONE_AWARENESS_ENABLED', True)
+        
         self.user_profiles: Dict[int, UserBehaviorProfile] = {}
         self._profile_cache_ttl_seconds = 3600
         
@@ -471,6 +488,7 @@ class EnhancedRiskEngine:
         self._initialize_streaming_callbacks()
         self._initialize_dynamic_policy_callbacks()
         self._initialize_secagg_callbacks()
+        self._initialize_enhanced_st_callbacks()
     
     def _register_config_listeners(self):
         @self.config_center.add_listener('RISK_ENGINE_ENABLED')
@@ -537,6 +555,26 @@ class EnhancedRiskEngine:
         def on_dynamic_thresholds_change(event: ConfigChangeEvent):
             self.use_dynamic_thresholds = event.new_value
             logger.info(f'Use dynamic thresholds: {event.new_value}')
+        
+        @self.config_center.add_listener('ENHANCED_ST_ENABLED')
+        def on_enhanced_st_enabled_change(event: ConfigChangeEvent):
+            self.enhanced_st_enabled = event.new_value
+            logger.info(f'Enhanced spatio-temporal service enabled: {event.new_value}')
+        
+        @self.config_center.add_listener('GEOFENCING_ENABLED')
+        def on_geofencing_enabled_change(event: ConfigChangeEvent):
+            self.geofencing_enabled = event.new_value
+            logger.info(f'Geo-fencing enabled: {event.new_value}')
+        
+        @self.config_center.add_listener('TRAJECTORY_PREDICTION_ENABLED')
+        def on_trajectory_prediction_enabled_change(event: ConfigChangeEvent):
+            self.trajectory_prediction_enabled = event.new_value
+            logger.info(f'Trajectory prediction enabled: {event.new_value}')
+        
+        @self.config_center.add_listener('TIMEZONE_AWARENESS_ENABLED')
+        def on_timezone_awareness_enabled_change(event: ConfigChangeEvent):
+            self.timezone_awareness_enabled = event.new_value
+            logger.info(f'Timezone awareness enabled: {event.new_value}')
     
     def _initialize_shadow_mode_callbacks(self):
         if not self.shadow_service:
@@ -1008,6 +1046,61 @@ class EnhancedRiskEngine:
             except Exception as e:
                 logger.error(f'ST-GNN anomaly detection failed: {e}')
         
+        enhanced_st_result = None
+        enhanced_st_score = 0.0
+        if self.enhanced_st_enabled and self.enhanced_st_service:
+            try:
+                ip_address = transaction_data.get('ip_address', '127.0.0.1')
+                location = self.stgnn_service.parse_location_from_ip(ip_address)
+                
+                enhanced_st_result = self.enhanced_st_service.process_transaction_with_enhanced_st(
+                    user_id=user_id,
+                    transaction_data=transaction_data,
+                    current_location=location,
+                    trace_id=trace_id
+                )
+                
+                if enhanced_st_result and enhanced_st_result.get('enabled'):
+                    enhanced_st_score = enhanced_st_result.get('anomaly_score', 0.0)
+                    anomaly_types = enhanced_st_result.get('anomaly_types', [])
+                    
+                    if enhanced_st_score > 0:
+                        result['enhanced_spatio_temporal'] = {
+                            'enabled': True,
+                            'anomaly_score': enhanced_st_score,
+                            'severity': enhanced_st_result.get('severity'),
+                            'anomaly_types': anomaly_types,
+                            'analysis_details': enhanced_st_result.get('analysis_details')
+                        }
+                        
+                        if enhanced_st_score >= 50:
+                            risk_score = min(risk_score + (enhanced_st_score * 0.6), 100)
+                            
+                            if risk_score >= block_threshold:
+                                risk_level = 'critical'
+                            elif risk_score >= approval_threshold:
+                                risk_level = 'high'
+                            elif risk_score >= verify_threshold:
+                                risk_level = 'medium'
+                            
+                            result['risk_score'] = int(risk_score)
+                            result['risk_level'] = risk_level
+                            result['decision_outcome'] = self._determine_decision_outcome(
+                                risk_score, block_threshold, approval_threshold, verify_threshold
+                            )
+                            result['needs_verification'] = risk_score >= verify_threshold
+                            result['needs_approval'] = risk_score >= approval_threshold
+                            result['should_block'] = risk_score >= block_threshold
+                    
+                    logger.info(
+                        f'Enhanced spatio-temporal detection: trace_id={trace_id}, '
+                        f'anomaly_score={enhanced_st_score}, '
+                        f'types={anomaly_types}'
+                    )
+                    
+            except Exception as e:
+                logger.error(f'Enhanced spatio-temporal detection failed: {e}')
+        
         federated_score = 0.0
         if self.federated_enabled and self.federated_service:
             try:
@@ -1219,8 +1312,13 @@ class EnhancedRiskEngine:
             'streaming_enabled': self.streaming_enabled,
             'dynamic_policy_enabled': self.dynamic_policy_enabled,
             'secagg_enabled': self.secagg_enabled,
+            'enhanced_st_enabled': self.enhanced_st_enabled,
+            'geofencing_enabled': self.geofencing_enabled,
+            'trajectory_prediction_enabled': self.trajectory_prediction_enabled,
+            'timezone_awareness_enabled': self.timezone_awareness_enabled,
             'use_dynamic_thresholds': self.use_dynamic_thresholds,
             'stgnn_anomaly_score': stgnn_anomaly_score,
+            'enhanced_st_score': enhanced_st_score,
             'federated_score': federated_score,
             'streaming_anomaly_score': streaming_anomaly_score,
             'policy_risk_score': policy_risk_score,
@@ -1759,6 +1857,12 @@ class EnhancedRiskEngine:
         
         logger.info('Secure Aggregation callbacks initialized')
     
+    def _initialize_enhanced_st_callbacks(self):
+        if not self.enhanced_st_service:
+            return
+        
+        logger.info('Enhanced spatio-temporal service callbacks initialized')
+    
     def get_stgnn_status(self) -> Dict[str, Any]:
         if not self.stgnn_service:
             return {
@@ -2025,6 +2129,43 @@ class EnhancedRiskEngine:
             return round_data.to_dict()
         return None
     
+    def get_enhanced_st_status(self) -> Dict[str, Any]:
+        if not self.enhanced_st_service:
+            return {
+                'enabled': False,
+                'stats': {}
+            }
+        
+        return {
+            'enabled': self.enhanced_st_enabled,
+            'geofencing_enabled': self.geofencing_enabled,
+            'trajectory_prediction_enabled': self.trajectory_prediction_enabled,
+            'timezone_awareness_enabled': self.timezone_awareness_enabled,
+            **self.enhanced_st_service.get_service_stats()
+        }
+    
+    def get_geofence_stats(self) -> Dict[str, Any]:
+        if not self.enhanced_st_service:
+            return {}
+        
+        return self.enhanced_st_service.get_geofence_stats()
+    
+    def get_user_trajectory_stats(self, user_id: int) -> Dict[str, Any]:
+        if not self.enhanced_st_service:
+            return {}
+        
+        return self.enhanced_st_service.get_user_trajectory_stats(user_id)
+    
+    def check_geofence_point(
+        self,
+        latitude: float,
+        longitude: float
+    ) -> List[Dict[str, Any]]:
+        if not self.enhanced_st_service:
+            return []
+        
+        return self.enhanced_st_service.check_geofence_point(latitude, longitude)
+    
     def get_integrated_status(self) -> Dict[str, Any]:
         return {
             'engine_enabled': self._enabled,
@@ -2061,6 +2202,13 @@ class EnhancedRiskEngine:
                 'secure_aggregation': {
                     'enabled': self.secagg_enabled,
                     'status': self.get_secagg_status() if self.secagg_enabled else None
+                },
+                'enhanced_spatio_temporal': {
+                    'enabled': self.enhanced_st_enabled,
+                    'geofencing_enabled': self.geofencing_enabled,
+                    'trajectory_prediction_enabled': self.trajectory_prediction_enabled,
+                    'timezone_awareness_enabled': self.timezone_awareness_enabled,
+                    'status': self.get_enhanced_st_status() if self.enhanced_st_enabled else None
                 }
             },
             'model': {

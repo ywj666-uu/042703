@@ -949,6 +949,119 @@ RISK_THRESHOLD_DEFAULTS: List[ThresholdConfig] = [
         max_value=100000000,
         is_dynamic=True
     ),
+    ThresholdConfig(
+        key='ENHANCED_ST_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable enhanced spatio-temporal service',
+        category='spatio_temporal',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='GEOFENCING_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable geo-fencing detection',
+        category='spatio_temporal',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='TRAJECTORY_PREDICTION_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable trajectory prediction with Kalman Filter',
+        category='spatio_temporal',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='TIMEZONE_AWARENESS_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable timezone awareness for cross-border transactions',
+        category='spatio_temporal',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='EST_ANOMALY_CRITICAL',
+        value=80.0,
+        value_type='float',
+        description='Critical anomaly threshold for enhanced spatio-temporal',
+        category='spatio_temporal',
+        default_value=80.0,
+        min_value=50.0,
+        max_value=100.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='EST_ANOMALY_HIGH',
+        value=50.0,
+        value_type='float',
+        description='High anomaly threshold for enhanced spatio-temporal',
+        category='spatio_temporal',
+        default_value=50.0,
+        min_value=30.0,
+        max_value=80.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='EST_ANOMALY_MEDIUM',
+        value=25.0,
+        value_type='float',
+        description='Medium anomaly threshold for enhanced spatio-temporal',
+        category='spatio_temporal',
+        default_value=25.0,
+        min_value=10.0,
+        max_value=50.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='TRAJECTORY_PREDICTION_HORIZON_SECONDS',
+        value=3600.0,
+        value_type='float',
+        description='Prediction horizon in seconds for trajectory prediction',
+        category='spatio_temporal',
+        default_value=3600.0,
+        min_value=60.0,
+        max_value=86400.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='TIME_TRAVEL_THRESHOLD_KMH',
+        value=1000.0,
+        value_type='float',
+        description='Speed threshold for time-travel anomaly detection (km/h)',
+        category='spatio_temporal',
+        default_value=1000.0,
+        min_value=500.0,
+        max_value=5000.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='KALMAN_PROCESS_VARIANCE',
+        value=1e-5,
+        value_type='float',
+        description='Process variance for Kalman Filter',
+        category='spatio_temporal',
+        default_value=1e-5,
+        min_value=1e-8,
+        max_value=1e-2,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='KALMAN_MEASUREMENT_VARIANCE',
+        value=1e-3,
+        value_type='float',
+        description='Measurement variance for Kalman Filter',
+        category='spatio_temporal',
+        default_value=1e-3,
+        min_value=1e-6,
+        max_value=1e-1,
+        is_dynamic=True
+    ),
 ]
 
 
