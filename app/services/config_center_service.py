@@ -513,6 +513,298 @@ RISK_THRESHOLD_DEFAULTS: List[ThresholdConfig] = [
         max_value=10000,
         is_dynamic=True
     ),
+    ThresholdConfig(
+        key='STGNN_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable spatio-temporal graph neural network anomaly detection',
+        category='stgnn',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='STGNN_MAX_PLAUSIBLE_SPEED_KMH',
+        value=1000.0,
+        value_type='float',
+        description='Maximum plausible travel speed for time-travel anomaly detection',
+        category='stgnn',
+        default_value=1000.0,
+        min_value=100.0,
+        max_value=3000.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='STGNN_ANOMALY_THRESHOLD',
+        value=50.0,
+        value_type='float',
+        description='Threshold for ST-GNN anomaly score to trigger risk flag',
+        category='stgnn',
+        default_value=50.0,
+        min_value=10.0,
+        max_value=90.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='STGNN_CRITICAL_THRESHOLD',
+        value=80.0,
+        value_type='float',
+        description='Threshold for ST-GNN anomaly score to block transaction',
+        category='stgnn',
+        default_value=80.0,
+        min_value=50.0,
+        max_value=95.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='STGNN_SCORE_WEIGHT',
+        value=0.5,
+        value_type='float',
+        description='Weight of ST-GNN anomaly score in overall risk calculation',
+        category='stgnn',
+        default_value=0.5,
+        min_value=0.1,
+        max_value=1.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='STGNN_HISTORY_WINDOW_DAYS',
+        value=90,
+        value_type='integer',
+        description='Number of days to keep user location history for profiling',
+        category='stgnn',
+        default_value=90,
+        min_value=7,
+        max_value=365,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='STGNN_MIN_COMMON_LOCATIONS',
+        value=3,
+        value_type='integer',
+        description='Minimum number of transactions needed to establish a common location',
+        category='stgnn',
+        default_value=3,
+        min_value=1,
+        max_value=10,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='FEDERATED_LEARNING_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable federated learning framework',
+        category='federated',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='FEDERATED_SCORE_WEIGHT',
+        value=0.3,
+        value_type='float',
+        description='Weight of federated learning score in overall risk calculation',
+        category='federated',
+        default_value=0.3,
+        min_value=0.1,
+        max_value=1.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='FEDERATED_ANOMALY_THRESHOLD',
+        value=30.0,
+        value_type='float',
+        description='Threshold for federated risk score to trigger risk flag',
+        category='federated',
+        default_value=30.0,
+        min_value=10.0,
+        max_value=70.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='FEDERATED_TRAINING_INTERVAL_HOURS',
+        value=24,
+        value_type='integer',
+        description='Interval between federated training rounds in hours',
+        category='federated',
+        default_value=24,
+        min_value=1,
+        max_value=168,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='FEDERATED_MIN_PARTICIPANTS',
+        value=2,
+        value_type='integer',
+        description='Minimum number of partners required to start training',
+        category='federated',
+        default_value=2,
+        min_value=1,
+        max_value=10,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='FEDERATED_DIFFERENTIAL_PRIVACY_EPSILON',
+        value=1.0,
+        value_type='float',
+        description='Epsilon parameter for differential privacy',
+        category='federated',
+        default_value=1.0,
+        min_value=0.1,
+        max_value=10.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='FEDERATED_DIFFERENTIAL_PRIVACY_DELTA',
+        value=1e-5,
+        value_type='float',
+        description='Delta parameter for differential privacy',
+        category='federated',
+        default_value=1e-5,
+        min_value=1e-7,
+        max_value=1e-3,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='FEDERATED_SECURE_AGGREGATION_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable secure aggregation for federated learning',
+        category='federated',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='CROSS_BORDER_HUB_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable multilateral cross-border payment hub',
+        category='cross_border',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='CROSS_BORDER_COMPLIANCE_SCORE',
+        value=20.0,
+        value_type='float',
+        description='Risk score contribution for compliance failures in cross-border payments',
+        category='cross_border',
+        default_value=20.0,
+        min_value=0.0,
+        max_value=50.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='CROSS_BORDER_SANCTION_SCORE',
+        value=90.0,
+        value_type='float',
+        description='Risk score contribution for sanction list matches',
+        category='cross_border',
+        default_value=90.0,
+        min_value=50.0,
+        max_value=100.0,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='CROSS_BORDER_DEFAULT_FEE_RATE',
+        value=0.001,
+        value_type='float',
+        description='Default fee rate for cross-border payments (0.1%)',
+        category='cross_border',
+        default_value=0.001,
+        min_value=0.0,
+        max_value=0.05,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='CROSS_BORDER_MAX_CONVERSION_SPREAD',
+        value=0.02,
+        value_type='float',
+        description='Maximum allowed spread for currency conversion (2%)',
+        category='cross_border',
+        default_value=0.02,
+        min_value=0.001,
+        max_value=0.1,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='CROSS_BORDER_PREFERRED_ROUTE',
+        value='cips',
+        value_type='string',
+        description='Preferred cross-border payment route type',
+        category='cross_border',
+        default_value='cips',
+        allowed_values=['cips', 'swift', 'correspondent', 'direct'],
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='XAI_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable explainable AI module for risk decisions',
+        category='xai',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='XAI_EXPLANATION_METHOD',
+        value='feature_importance',
+        value_type='string',
+        description='Default XAI explanation method',
+        category='xai',
+        default_value='feature_importance',
+        allowed_values=['feature_importance', 'shap', 'lime', 'rule_based'],
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='XAI_MIN_CONFIDENCE',
+        value=0.6,
+        value_type='float',
+        description='Minimum confidence required for XAI explanation',
+        category='xai',
+        default_value=0.6,
+        min_value=0.3,
+        max_value=0.95,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='XAI_MAX_FEATURES',
+        value=10,
+        value_type='integer',
+        description='Maximum number of features to show in explanation',
+        category='xai',
+        default_value=10,
+        min_value=3,
+        max_value=20,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='XAI_AUTO_GENERATE_REPORTS',
+        value=True,
+        value_type='boolean',
+        description='Automatically generate XAI explanations for all decisions',
+        category='xai',
+        default_value=True,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='XAI_AUDIT_REPORT_RETENTION_DAYS',
+        value=365,
+        value_type='integer',
+        description='Number of days to retain audit reports',
+        category='xai',
+        default_value=365,
+        min_value=90,
+        max_value=2555,
+        is_dynamic=True
+    ),
+    ThresholdConfig(
+        key='XAI_HASH_SIGNATURE_ENABLED',
+        value=True,
+        value_type='boolean',
+        description='Enable hash signature for audit report integrity',
+        category='xai',
+        default_value=True,
+        is_dynamic=True
+    ),
 ]
 
 

@@ -65,6 +65,32 @@ from app.services.dual_write_service import (
     WriteStatus,
     DualWriteResult
 )
+from app.services.st_gnn_service import (
+    stgnn_service,
+    GeoLocation,
+    STGNNAnomalyResult,
+    AnomalySeverity
+)
+from app.services.federated_learning_service import (
+    federated_learning_service,
+    FederatedPartner,
+    FederatedModel
+)
+from app.services.xai_audit_service import (
+    xai_service,
+    XAIExplanation,
+    RegulatoryAuditReport,
+    AuditReportType,
+    ExplainabilityMethod
+)
+from app.services.cross_border_hub_service import (
+    cross_border_hub,
+    MultilateralPayment,
+    RegionalPartner,
+    PaymentRoute,
+    ComplianceCheck,
+    PaymentDirection
+)
 
 logger = logging.getLogger(__name__)
 
@@ -392,8 +418,18 @@ class EnhancedRiskEngine:
         self.shadow_service = shadow_mode_service
         self.dual_write_service = dual_write_service
         
+        self.stgnn_service = stgnn_service
+        self.federated_service = federated_learning_service
+        self.xai_service = xai_service
+        self.cross_border_hub = cross_border_hub
+        
         self.shadow_enabled = self.config_center.get('SHADOW_MODE_ENABLED', False)
         self.shadow_mode = self.config_center.get('SHADOW_MODE_STATUS', ShadowModeStatus.PASSIVE.value)
+        
+        self.stgnn_enabled = self.config_center.get('STGNN_ENABLED', True)
+        self.federated_enabled = self.config_center.get('FEDERATED_LEARNING_ENABLED', True)
+        self.xai_enabled = self.config_center.get('XAI_ENABLED', True)
+        self.cross_border_enabled = self.config_center.get('CROSS_BORDER_HUB_ENABLED', True)
         
         self.user_profiles: Dict[int, UserBehaviorProfile] = {}
         self._profile_cache_ttl_seconds = 3600
@@ -402,6 +438,8 @@ class EnhancedRiskEngine:
         self._enabled = self.config_center.get('RISK_ENGINE_ENABLED', True)
         
         self._initialize_shadow_mode_callbacks()
+        self._initialize_stgnn_callbacks()
+        self._initialize_federated_callbacks()
     
     def _register_config_listeners(self):
         @self.config_center.add_listener('RISK_ENGINE_ENABLED')
@@ -428,6 +466,26 @@ class EnhancedRiskEngine:
                     logger.info(f'Shadow mode status changed: {event.new_value}')
                 except ValueError:
                     logger.warning(f'Invalid shadow mode status: {event.new_value}')
+        
+        @self.config_center.add_listener('STGNN_ENABLED')
+        def on_stgnn_enabled_change(event: ConfigChangeEvent):
+            self.stgnn_enabled = event.new_value
+            logger.info(f'ST-GNN enabled: {event.new_value}')
+        
+        @self.config_center.add_listener('FEDERATED_LEARNING_ENABLED')
+        def on_federated_enabled_change(event: ConfigChangeEvent):
+            self.federated_enabled = event.new_value
+            logger.info(f'Federated learning enabled: {event.new_value}')
+        
+        @self.config_center.add_listener('XAI_ENABLED')
+        def on_xai_enabled_change(event: ConfigChangeEvent):
+            self.xai_enabled = event.new_value
+            logger.info(f'XAI module enabled: {event.new_value}')
+        
+        @self.config_center.add_listener('CROSS_BORDER_HUB_ENABLED')
+        def on_cross_border_enabled_change(event: ConfigChangeEvent):
+            self.cross_border_enabled = event.new_value
+            logger.info(f'Cross-border hub enabled: {event.new_value}')
     
     def _initialize_shadow_mode_callbacks(self):
         if not self.shadow_service:
@@ -786,6 +844,190 @@ class EnhancedRiskEngine:
                 
             except Exception as e:
                 logger.error(f'Failed to compare shadow results: {e}')
+        
+        stgnn_anomaly = None
+        stgnn_anomaly_score = 0.0
+        if self.stgnn_enabled and self.stgnn_service:
+            try:
+                ip_address = transaction_data.get('ip_address', '127.0.0.1')
+                location = self.stgnn_service.parse_location_from_ip(ip_address)
+                
+                stgnn_anomaly = self.stgnn_service.detect_spatio_temporal_anomaly(
+                    user_id=user_id,
+                    transaction_data=transaction_data,
+                    trace_id=trace_id,
+                    current_location=location
+                )
+                
+                if stgnn_anomaly:
+                    stgnn_anomaly_score = stgnn_anomaly.anomaly_score
+                    
+                    if stgnn_anomaly_score > 0:
+                        result['stgnn_anomaly'] = {
+                            'anomaly_id': stgnn_anomaly.anomaly_id,
+                            'anomaly_score': stgnn_anomaly_score,
+                            'severity': stgnn_anomaly.severity.value,
+                            'anomaly_types': stgnn_anomaly.anomaly_types,
+                            'from_location': stgnn_anomaly.from_location.to_dict() if stgnn_anomaly.from_location else None,
+                            'to_location': stgnn_anomaly.to_location.to_dict() if stgnn_anomaly.to_location else None,
+                            'required_speed_kmh': stgnn_anomaly.required_speed_kmh,
+                            'time_diff_hours': stgnn_anomaly.time_diff_hours,
+                            'distance_km': stgnn_anomaly.distance_km
+                        }
+                        
+                        if stgnn_anomaly_score >= 50:
+                            risk_score = min(risk_score + (stgnn_anomaly_score * 0.5), 100)
+                            
+                            if risk_score >= block_threshold:
+                                risk_level = 'critical'
+                            elif risk_score >= approval_threshold:
+                                risk_level = 'high'
+                            elif risk_score >= verify_threshold:
+                                risk_level = 'medium'
+                            
+                            result['risk_score'] = int(risk_score)
+                            result['risk_level'] = risk_level
+                            result['decision_outcome'] = self._determine_decision_outcome(
+                                risk_score, block_threshold, approval_threshold, verify_threshold
+                            )
+                            result['needs_verification'] = risk_score >= verify_threshold
+                            result['needs_approval'] = risk_score >= approval_threshold
+                            result['should_block'] = risk_score >= block_threshold
+                    
+                    logger.info(
+                        f'ST-GNN anomaly detection: trace_id={trace_id}, '
+                        f'anomaly_score={stgnn_anomaly_score}, '
+                        f'types={stgnn_anomaly.anomaly_types}'
+                    )
+                    
+            except Exception as e:
+                logger.error(f'ST-GNN anomaly detection failed: {e}')
+        
+        federated_score = 0.0
+        if self.federated_enabled and self.federated_service:
+            try:
+                federated_score, federated_details = self.federated_service.get_federated_risk_score(
+                    features=weighted_features
+                )
+                
+                if federated_score > 0:
+                    result['federated_risk'] = {
+                        'score': federated_score,
+                        'details': federated_details
+                    }
+                    
+                    if federated_score >= 30:
+                        risk_score = min(risk_score + (federated_score * 0.3), 100)
+                        
+                        if risk_score >= block_threshold:
+                            risk_level = 'critical'
+                        elif risk_score >= approval_threshold:
+                            risk_level = 'high'
+                        
+                        result['risk_score'] = int(risk_score)
+                        result['risk_level'] = risk_level
+                        result['decision_outcome'] = self._determine_decision_outcome(
+                            risk_score, block_threshold, approval_threshold, verify_threshold
+                        )
+                        result['needs_verification'] = risk_score >= verify_threshold
+                        result['needs_approval'] = risk_score >= approval_threshold
+                        result['should_block'] = risk_score >= block_threshold
+                    
+                    logger.debug(
+                        f'Federated risk assessment: trace_id={trace_id}, score={federated_score}'
+                    )
+                    
+            except Exception as e:
+                logger.error(f'Federated risk assessment failed: {e}')
+        
+        xai_explanation = None
+        if self.xai_enabled and self.xai_service:
+            try:
+                xai_explanation = self.xai_service.explain_risk_decision(
+                    transaction_data=transaction_data,
+                    risk_result=result,
+                    features=weighted_features
+                )
+                
+                if xai_explanation:
+                    result['xai_explanation'] = {
+                        'explanation_id': xai_explanation.explanation_id,
+                        'method': xai_explanation.method.value,
+                        'feature_contributions': [
+                            fc.to_dict() for fc in xai_explanation.feature_contributions[:5]
+                        ],
+                        'mitigating_factors': xai_explanation.mitigating_factors,
+                        'aggravating_factors': xai_explanation.aggravating_factors,
+                        'confidence_score': xai_explanation.confidence_score,
+                        'human_readable_summary': xai_explanation.generate_human_readable()[:1000]
+                    }
+                    
+                    logger.debug(
+                        f'XAI explanation generated: trace_id={trace_id}, '
+                        f'explanation_id={xai_explanation.explanation_id}'
+                    )
+                    
+            except Exception as e:
+                logger.error(f'XAI explanation generation failed: {e}')
+        
+        if transaction_data.get('is_cross_border') and self.cross_border_enabled and self.cross_border_hub:
+            try:
+                cross_border_payment, cross_border_result = self.cross_border_hub.process_cross_border_payment(
+                    transaction_data=transaction_data,
+                    trace_id=trace_id
+                )
+                
+                if cross_border_payment:
+                    result['cross_border'] = {
+                        'payment_id': cross_border_payment.payment_id,
+                        'to_partner_id': cross_border_payment.to_partner_id,
+                        'payment_direction': cross_border_payment.payment_direction.value,
+                        'route_type': cross_border_payment.route_type.value,
+                        'converted_amount': float(cross_border_payment.converted_amount),
+                        'to_currency': cross_border_payment.to_currency,
+                        'exchange_rate': float(cross_border_payment.exchange_rate),
+                        'fee_amount': float(cross_border_payment.fee_amount),
+                        'compliance_status': cross_border_payment.compliance_status.value,
+                        'stgnn_anomaly_cross_border': (
+                            cross_border_payment.stgnn_anomaly.to_dict() 
+                            if cross_border_payment.stgnn_anomaly else None
+                        )
+                    }
+                    
+                    if cross_border_payment.compliance_status in ['flagged', 'held']:
+                        compliance_risk_add = 20
+                        risk_score = min(risk_score + compliance_risk_add, 100)
+                        
+                        if risk_score >= block_threshold:
+                            risk_level = 'critical'
+                        
+                        result['risk_score'] = int(risk_score)
+                        result['risk_level'] = risk_level
+                        result['decision_outcome'] = self._determine_decision_outcome(
+                            risk_score, block_threshold, approval_threshold, verify_threshold
+                        )
+                        result['needs_verification'] = risk_score >= verify_threshold
+                        result['needs_approval'] = risk_score >= approval_threshold
+                        result['should_block'] = risk_score >= block_threshold
+                    
+                    logger.info(
+                        f'Cross-border payment processed: trace_id={trace_id}, '
+                        f'payment_id={cross_border_payment.payment_id}, '
+                        f'compliance_status={cross_border_payment.compliance_status.value}'
+                    )
+                    
+            except Exception as e:
+                logger.error(f'Cross-border payment processing failed: {e}')
+        
+        result['integrated_assessment'] = {
+            'stgnn_enabled': self.stgnn_enabled,
+            'federated_enabled': self.federated_enabled,
+            'xai_enabled': self.xai_enabled,
+            'cross_border_enabled': self.cross_border_enabled,
+            'stgnn_anomaly_score': stgnn_anomaly_score,
+            'federated_score': federated_score,
+            'total_risk_score': risk_score
+        }
         
         self._log_risk_event(transaction_data, result, explanation if 'explanation' in dir() else None)
         
@@ -1288,6 +1530,201 @@ class EnhancedRiskEngine:
             user_id=user_id,
             limit=limit
         )
+    
+    def _initialize_stgnn_callbacks(self):
+        if not self.stgnn_service:
+            return
+        
+        logger.info('ST-GNN callbacks initialized')
+    
+    def _initialize_federated_callbacks(self):
+        if not self.federated_service:
+            return
+        
+        logger.info('Federated learning callbacks initialized')
+    
+    def get_stgnn_status(self) -> Dict[str, Any]:
+        if not self.stgnn_service:
+            return {
+                'enabled': False,
+                'stats': {}
+            }
+        
+        return {
+            'enabled': self.stgnn_enabled,
+            **self.stgnn_service.get_graph_stats()
+        }
+    
+    def get_user_geo_profile(self, user_id: int) -> Optional[Dict[str, Any]]:
+        if not self.stgnn_service:
+            return None
+        
+        profile = self.stgnn_service.get_user_geo_profile(user_id)
+        if profile:
+            return profile.to_dict()
+        return None
+    
+    def detect_spatio_temporal_anomaly(
+        self,
+        user_id: int,
+        transaction_data: Dict[str, Any],
+        trace_id: str,
+        current_location: GeoLocation = None
+    ) -> Optional[STGNNAnomalyResult]:
+        if not self.stgnn_service or not self.stgnn_enabled:
+            return None
+        
+        if current_location is None:
+            ip_address = transaction_data.get('ip_address', '127.0.0.1')
+            current_location = self.stgnn_service.parse_location_from_ip(ip_address)
+        
+        return self.stgnn_service.detect_spatio_temporal_anomaly(
+            user_id=user_id,
+            transaction_data=transaction_data,
+            trace_id=trace_id,
+            current_location=current_location
+        )
+    
+    def get_federated_status(self) -> Dict[str, Any]:
+        if not self.federated_service:
+            return {
+                'enabled': False,
+                'stats': {}
+            }
+        
+        return {
+            'enabled': self.federated_enabled,
+            **self.federated_service.get_stats()
+        }
+    
+    def get_federated_partners(self) -> List[Dict[str, Any]]:
+        if not self.federated_service:
+            return []
+        
+        partners = self.federated_service.get_active_partners()
+        return [p.to_dict() for p in partners]
+    
+    def get_federated_risk_score(
+        self,
+        features: List[float]
+    ) -> Tuple[float, Dict[str, Any]]:
+        if not self.federated_service or not self.federated_enabled:
+            return 0.0, {'error': 'Federated learning not enabled'}
+        
+        return self.federated_service.get_federated_risk_score(features)
+    
+    def get_xai_status(self) -> Dict[str, Any]:
+        if not self.xai_service:
+            return {
+                'enabled': False,
+                'stats': {}
+            }
+        
+        return {
+            'enabled': self.xai_enabled,
+            **self.xai_service.get_stats()
+        }
+    
+    def explain_risk_decision(
+        self,
+        transaction_data: Dict[str, Any],
+        risk_result: Dict[str, Any],
+        features: List[float],
+        method: ExplainabilityMethod = None
+    ) -> Optional[XAIExplanation]:
+        if not self.xai_service or not self.xai_enabled:
+            return None
+        
+        return self.xai_service.explain_risk_decision(
+            transaction_data=transaction_data,
+            risk_result=risk_result,
+            features=features,
+            method=method
+        )
+    
+    def generate_audit_report(
+        self,
+        report_type: AuditReportType,
+        start_date: datetime,
+        end_date: datetime = None,
+        user_id: int = None,
+        transaction_id: str = None
+    ) -> Optional[RegulatoryAuditReport]:
+        if not self.xai_service or not self.xai_enabled:
+            return None
+        
+        return self.xai_service.generate_audit_report(
+            report_type=report_type,
+            start_date=start_date,
+            end_date=end_date,
+            user_id=user_id,
+            transaction_id=transaction_id
+        )
+    
+    def get_cross_border_hub_status(self) -> Dict[str, Any]:
+        if not self.cross_border_hub:
+            return {
+                'enabled': False,
+                'stats': {}
+            }
+        
+        return {
+            'enabled': self.cross_border_enabled,
+            **self.cross_border_hub.get_hub_stats()
+        }
+    
+    def process_cross_border_payment(
+        self,
+        transaction_data: Dict[str, Any],
+        trace_id: str
+    ) -> Tuple[Optional[MultilateralPayment], Dict[str, Any]]:
+        if not self.cross_border_hub or not self.cross_border_enabled:
+            return None, {'error': 'Cross-border hub not enabled'}
+        
+        return self.cross_border_hub.process_cross_border_payment(
+            transaction_data=transaction_data,
+            trace_id=trace_id
+        )
+    
+    def get_regional_partners(self) -> List[Dict[str, Any]]:
+        if not self.cross_border_hub:
+            return []
+        
+        partners = self.cross_border_hub.partners.values()
+        return [p.to_dict() for p in partners if p.is_active]
+    
+    def get_integrated_status(self) -> Dict[str, Any]:
+        return {
+            'engine_enabled': self._enabled,
+            'modules': {
+                'shadow_mode': {
+                    'enabled': self.shadow_enabled,
+                    'mode': self.shadow_mode
+                },
+                'stgnn': {
+                    'enabled': self.stgnn_enabled,
+                    'status': self.get_stgnn_status() if self.stgnn_enabled else None
+                },
+                'federated_learning': {
+                    'enabled': self.federated_enabled,
+                    'status': self.get_federated_status() if self.federated_enabled else None
+                },
+                'xai': {
+                    'enabled': self.xai_enabled,
+                    'status': self.get_xai_status() if self.xai_enabled else None
+                },
+                'cross_border_hub': {
+                    'enabled': self.cross_border_enabled,
+                    'status': self.get_cross_border_hub_status() if self.cross_border_enabled else None
+                }
+            },
+            'model': {
+                'version': self.risk_model.model_version,
+                'name': self.risk_model.model_name,
+                'threshold': self.risk_model.threshold
+            },
+            'user_profiles_cached': len(self.user_profiles)
+        }
 
 
 enhanced_risk_engine = EnhancedRiskEngine()
